@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/static/argus-brand/assets/logo/apple-touch-icon-180.png" />
   <link rel="stylesheet" href="/static/argus-brand/tokens.css" />
   <link rel="stylesheet" href="/static/argus-brand/components.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=settings-model-catalog-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=report-tabs-1" />
   <script src="/static/theme.js"></script>
   <!-- marked 15.0.12, DOMPurify 3.2.4, Chart.js 4.4.7. Pinned local copies, not the CDN. -->
   <script src="/static/vendor/purify.min.js"></script>
@@ -164,21 +164,28 @@
             <h1 class="ar-h1">Reports</h1>
             <p class="ar-muted">Per-stock TradingAgents runs</p>
           </div>
-          <div class="ar-field ar-field--filter">
-            <label class="ar-label" for="repFilter">Ticker</label>
-            <select class="ar-select" id="repFilter"><option value="">All tickers</option></select>
+          <div class="ar-report-filters">
+            <div class="ar-field ar-field--filter">
+              <label class="ar-label" for="repFilter">Ticker</label>
+              <select class="ar-select" id="repFilter"><option value="">All tickers</option></select>
+            </div>
+            <div class="ar-field ar-field--filter">
+              <label class="ar-label" for="repThemeFilter">Current theme</label>
+              <select class="ar-select" id="repThemeFilter"><option value="">All themes</option></select>
+            </div>
           </div>
         </div>
-        <div class="ar-grid">
-          <section class="ar-card ar-span-4">
+        <div class="ar-report-layout">
+          <section class="ar-card ar-report-history">
             <div class="ar-card__header"><h2 class="ar-card__title">History</h2></div>
-            <div class="ar-card__body"><div class="ar-list" id="repList" role="listbox" aria-label="Reports"></div></div>
+            <div class="ar-card__body"><div class="ar-list" id="repList" role="list" aria-label="Reports"></div></div>
           </section>
-          <section class="ar-card ar-span-8">
+          <section class="ar-card ar-report-reader">
             <div class="ar-card__header"><h2 class="ar-card__title" id="repTitle">Select a report</h2><button class="ar-btn" id="repExportPdf" type="button" disabled>Export report as PDF</button></div>
             <div class="ar-card__body ar-stack">
               <div id="repMeta" class="ar-subtle"></div>
-              <div class="ar-md" id="repMd"><p class="ar-muted">Pick a report on the left.</p></div>
+              <div class="ar-report-tabs" id="repTabs" role="tablist" aria-label="Stock report sections"></div>
+              <div class="ar-md" id="repMd" role="tabpanel" tabindex="0"><p class="ar-muted">Pick a report on the left.</p></div>
             </div>
           </section>
         </div>
@@ -190,13 +197,40 @@
             <h1 class="ar-h1">Fund manager</h1>
             <p class="ar-muted" id="fmSub">Whole-portfolio plan</p>
           </div>
-          <div class="ar-field ar-field--filter">
-            <label class="ar-label" for="fmDate">Plan</label>
-            <select class="ar-select" id="fmDate"></select>
+          <div class="ar-report-filters">
+            <div class="ar-field ar-field--filter">
+              <label class="ar-label" for="fmDate">Run date</label>
+              <select class="ar-select" id="fmDate"></select>
+            </div>
+            <div class="ar-field ar-field--filter">
+              <label class="ar-label" for="fmStatusFilter">Status</label>
+              <select class="ar-select" id="fmStatusFilter">
+                <option value="">All statuses</option><option value="complete">Completed review</option>
+                <option value="incomplete">Incomplete review</option><option value="snapshot">Quantitative snapshot</option>
+                <option value="unknown">Outcome unknown</option>
+              </select>
+            </div>
           </div>
         </div>
+        <div class="ar-report-layout ar-report-layout--fund">
+        <aside class="ar-card ar-report-history">
+          <div class="ar-card__header"><h2 class="ar-card__title">Run history</h2></div>
+          <div class="ar-card__body"><div class="ar-list" id="fmHistory" role="list" aria-label="Fund manager runs"></div></div>
+        </aside>
+        <div class="ar-report-detail ar-stack">
+        <div class="ar-card__header"><h2 class="ar-card__title" id="fmReportTitle">Fund Manager report</h2><button class="ar-btn" id="fmExportPdf" type="button" disabled>Export full report as PDF</button></div>
+        <div class="ar-report-tabs" id="fmTabs" role="tablist" aria-label="Fund manager report sections"></div>
+        <section class="ar-report-panel" id="fmPanelSummary" role="tabpanel" data-fm-panel="summary">
+        <div class="ar-grid">
+          <section class="ar-card ar-span-12">
+            <div class="ar-card__header"><h2 class="ar-card__title">Decision summary</h2></div>
+            <div class="ar-card__body ar-prose" id="fmSummary"><p class="ar-muted">—</p></div>
+          </section>
+        </div>
+        </section>
+        <section class="ar-report-panel hidden" id="fmPanelTrades" role="tabpanel" data-fm-panel="trades">
         <section class="ar-card ar-card--flush">
-          <div class="ar-card__header"><h2 class="ar-card__title">Trades</h2><button class="ar-btn" id="fmExportPdf" type="button" disabled>Export report as PDF</button></div>
+          <div class="ar-card__header"><h2 class="ar-card__title">Trades</h2></div>
           <div class="ar-table-wrap">
             <table class="ar-table" id="fmTrades">
               <thead>
@@ -209,20 +243,14 @@
             </table>
           </div>
         </section>
-        <div class="ar-grid">
-          <section class="ar-card ar-span-6">
-            <div class="ar-card__header"><h2 class="ar-card__title">Decision summary</h2></div>
-            <div class="ar-card__body ar-prose" id="fmSummary"><p class="ar-muted">—</p></div>
-          </section>
-          <section class="ar-card ar-span-6">
-            <div class="ar-card__header"><h2 class="ar-card__title">Run history</h2></div>
-            <div class="ar-card__body"><div class="ar-list" id="fmHistory"></div></div>
-          </section>
-        </div>
+        </section>
+        <section class="ar-report-panel hidden" id="fmPanelContext" role="tabpanel" data-fm-panel="context">
         <section class="ar-card">
           <div class="ar-card__header"><h2 class="ar-card__title">Portfolio context and position outcomes</h2></div>
           <div class="ar-card__body" id="fmDecisionContext"><p class="ar-muted">—</p></div>
         </section>
+        </section>
+        <section class="ar-report-panel hidden" id="fmPanelRisk" role="tabpanel" data-fm-panel="risk">
         <section class="ar-card hidden" id="fmUnvalidatedCard" aria-labelledby="fmUnvalidatedTitle">
           <div class="ar-card__header"><h2 class="ar-card__title" id="fmUnvalidatedTitle">Unvalidated model output</h2></div>
           <div class="ar-card__body ar-stack">
@@ -230,10 +258,25 @@
             <div id="fmUnvalidatedOutput"></div>
           </div>
         </section>
+        <section class="ar-card" id="fmRiskPanel">
+          <div class="ar-card__header"><h2 class="ar-card__title">Risk and review notes</h2></div>
+          <div class="ar-card__body ar-md" id="fmRiskMd"></div>
+        </section>
+        </section>
+        <section class="ar-report-panel hidden" id="fmPanelFull" role="tabpanel" data-fm-panel="full">
         <section class="ar-card">
           <div class="ar-card__header"><h2 class="ar-card__title">Full report</h2></div>
           <div class="ar-card__body"><div class="ar-md" id="fmMd"></div></div>
         </section>
+        </section>
+        <section class="ar-report-panel hidden" id="fmPanelEvidence" role="tabpanel" data-fm-panel="evidence">
+          <section class="ar-card">
+            <div class="ar-card__header"><h2 class="ar-card__title">Research and appendices</h2></div>
+            <div class="ar-card__body"><div class="ar-md" id="fmEvidenceMd"></div></div>
+          </section>
+        </section>
+        </div>
+        </div>
       </section>
 
       <section id="tab-themes" class="ar-page hidden" role="tabpanel">
@@ -562,6 +605,6 @@
   <script src="/static/portfolio-holdings-render.js"></script>
   <script src="/static/fund-trade-render.js?v=fund-context-1"></script>
   <script src="/static/run-draft.js?v=runs-draft-1"></script>
-  <script src="/static/app.js?v=settings-model-catalog-3"></script>
+  <script src="/static/app.js?v=report-tabs-1"></script>
 </body>
 </html>

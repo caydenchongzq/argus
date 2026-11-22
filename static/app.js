@@ -19,11 +19,15 @@ const state = {
   reports: [],
   latestByTicker: {},
   fund: null,
+  fundHistory: [],
   themeReport: null,
   runs: [],
   flags: {},
   selectedReport: null,
+  stockReportGeneration: 0,
   stockReport: null,
+  selectedFundPath: null,
+  fundLoadGeneration: 0,
   selectedRun: null,
   runScopeRows: {},
   runDraft: RunDraft.create(),
@@ -1215,16 +1219,27 @@ async function loadReports() {
     return `<option value="${esc(t)}">${esc(t + r)}</option>`;
   }).join("");
   sel.value = cur;
+  const themeSel = $("#repThemeFilter");
+  const theme = themeSel.value;
+  const themes = [...new Set(state.reports.flatMap((report) => report.current_themes || []))].sort();
+  themeSel.innerHTML = `<option value="">All themes</option>${themes.map((value) => `<option value="${esc(value)}">${esc(value)}</option>`).join("")}<option value="__unclassified">Unclassified</option>`;
+  themeSel.value = [...themeSel.options].some((option) => option.value === theme) ? theme : "";
   renderReportList();
 }
 
 function renderReportList() {
+  const focusedId = document.activeElement?.dataset?.id;
   const filter = $("#repFilter").value;
-  const items = state.reports.filter((r) => !filter || r.ticker === filter);
+  const theme = $("#repThemeFilter").value;
+  const items = state.reports.filter((report) => {
+    const themes = report.current_themes || [];
+    return (!filter || report.ticker === filter)
+      && (!theme || (theme === "__unclassified" ? themes.length === 0 : themes.includes(theme)));
+  });
   $("#repList").innerHTML = items.map((r) => {
     const latest = state.latestByTicker[r.ticker]?.id === r.id;
     const on = state.selectedReport === r.id;
-    return `<div class="ar-list__item" role="option" aria-selected="${on ? "true" : "false"}" data-id="${esc(r.id)}">
+    return `<button class="ar-list__item" type="button" aria-pressed="${on ? "true" : "false"}" data-id="${esc(r.id)}">
       <div>
         <div><span class="ar-ticker">${esc(r.ticker)}</span>
           ${r.rating ? ratingMarkup(r.rating) : ""}
@@ -1232,53 +1247,206 @@ function renderReportList() {
         </div>
         <div class="ar-list__meta">${esc(r.analysis_date || r.ymd || "")} · ${esc(r.generated || r.stamp || r.id)}</div>
       </div>
-    </div>`;
+    </button>`;
   }).join("") || `<div class="ar-muted">No reports yet</div>`;
+  if (focusedId) $("#repList").querySelector(`[data-id="${CSS.escape(focusedId)}"]`)?.focus({ preventScroll: true });
 }
 
 $("#repFilter").addEventListener("change", renderReportList);
+$("#repThemeFilter").addEventListener("change", renderReportList);
+
+function splitTopLevelSections(markdown, allowedHeadings) {
+  const sections = [];
+  let current = null;
+  let fence = null;
+  for (const line of String(markdown || "").split(/(?<=\n)/)) {
+    const fenceMatch = line.trimEnd().match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      if (!fence) fence = { character: fenceMatch[1][0], length: fenceMatch[1].length };
+      else if (fenceMatch[1][0] === fence.character && fenceMatch[1].length >= fence.length && !fenceMatch[2].trim()) fence = null;
+    }
+    const heading = !fence && line.match(/^##\s+(.+?)\s*#*\s*\n?$/);
+    if (heading && (!allowedHeadings || allowedHeadings.test(heading[1].trim()))) {
+      if (current) sections.push(current);
+      current = { title: heading[1].trim(), markdown: line };
+    } else if (current) current.markdown += line;
+    else if (sections.length) sections[sections.length - 1].markdown += line;
+    else current = { title: "", markdown: line };
+  }
+  if (current) sections.push(current);
+  return sections;
+}
+
+function setupReportTabs(container, panel, tabs, initial, onChange) {
+  const panelForTab = (id) => container.id === "repTabs" ? "repMd"
+    : ({ summary: "fmPanelSummary", trades: "fmPanelTrades", context: "fmPanelContext", risk: "fmPanelRisk", full: "fmPanelFull", evidence: "fmPanelEvidence" }[id]);
+  container.innerHTML = tabs.map(([id, label]) => `<button type="button" class="ar-report-tab" role="tab" id="${container.id}-${id}" aria-controls="${panelForTab(id)}" aria-selected="${id === initial}" tabindex="${id === initial ? "0" : "-1"}" data-tab="${id}">${esc(label)}</button>`).join("");
+  const activate = (id, focus = false) => {
+    for (const button of container.querySelectorAll("[role=tab]")) {
+      const selected = button.dataset.tab === id;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      if (selected && focus) button.focus();
+    }
+    onChange(id);
+    const panelElement = document.getElementById(panelForTab(id));
+    if (panelElement) panelElement.setAttribute("aria-labelledby", `${container.id}-${id}`);
+  };
+  container.onclick = (event) => {
+    const button = event.target.closest("[role=tab]");
+    if (button) activate(button.dataset.tab);
+  };
+  container.onkeydown = (event) => {
+    const buttons = [...container.querySelectorAll("[role=tab]")];
+    const index = buttons.indexOf(event.target);
+    if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    event.preventDefault();
+    const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1
+      : (index + (event.key === "ArrowRight" ? 1 : buttons.length - 1)) % buttons.length;
+    activate(buttons[next].dataset.tab, true);
+  };
+  activate(initial);
+}
+
+function renderStockReport(data) {
+  const preambleAndSections = splitTopLevelSections(data.markdown, /^[IVX]+\.\s+(?:Analyst Team Reports|Research Team Decision|Trading Team Plan|Risk Management Team Decision|Portfolio Manager Decision|Instrument Research Debate|Instrument Hypothesis|Instrument Risk Review|Instrument Research Brief)$/i);
+  const preamble = preambleAndSections.find((section) => !section.title);
+  const sections = preambleAndSections.filter((section) => section.title);
+  const brief = sections.find((section) => /instrument research brief/i.test(section.title));
+  const summarySection = preamble ? splitTopLevelSections(preamble.markdown, /^(?:Executive Summary|Summary)$/i)
+    .find((section) => /^(?:executive summary|summary)$/i.test(section.title)) : null;
+  const explicitSummary = summarySection?.markdown || "";
+  const briefSummary = brief ? ["Instrument Outlook", "Thesis", "Counter Thesis", "Confidence"]
+    .map((label) => {
+      const match = brief.markdown.match(new RegExp(`(?:^|\\n)\\*\\*${label}\\*\\*:\\s*([\\s\\S]*?)(?=\\n\\*\\*[^*]+\\*\\*:|$)`, "i"));
+      return match ? `### ${label}\n\n${match[1].trim()}` : "";
+    }).filter(Boolean).join("\n\n") || (brief ? brief.markdown : "") : "";
+  const summary = explicitSummary || briefSummary;
+  const sectionLabel = (title) => {
+    if (/Analyst Team Reports/.test(title)) return "Analysts";
+    if (/Research Team Decision|Instrument Research Debate/.test(title)) return "Research";
+    if (/Trading Team Plan|Instrument Hypothesis/.test(title)) return "Hypothesis";
+    if (/Risk Management Team Decision|Instrument Risk Review/.test(title)) return "Risk";
+    if (/Instrument Research Brief/.test(title)) return "Research brief";
+    if (/Portfolio Manager Decision/.test(title)) return "Decision";
+    return title;
+  };
+  const tabs = [["summary", "Summary"], ...sections.map((section, index) => [`section-${index}`, sectionLabel(section.title)]), ["full", "Full report"]];
+  const content = new Map([["summary", summary || ""]]);
+  sections.forEach((section, index) => content.set(`section-${index}`, section.markdown));
+  content.set("full", data.markdown || "");
+  setupReportTabs($("#repTabs"), null, tabs, "summary", (id) => {
+    const markdown = content.get(id);
+    renderMarkdown($("#repMd"), markdown || (id === "summary" ? "No summary available for this report." : "No content available for this section."));
+  });
+}
+
 $("#repList").addEventListener("click", async (e) => {
   const item = e.target.closest("[data-id]");
   if (!item) return;
   state.selectedReport = item.dataset.id;
+  const generation = ++state.stockReportGeneration;
   const requestedId = state.selectedReport;
   state.stockReport = null;
   $("#repExportPdf").disabled = true;
+  $("#repTabs").replaceChildren();
+  $("#repTitle").textContent = item.dataset.id.split("_")[0];
+  $("#repMeta").textContent = "Loading report…";
+  $("#repMd").textContent = "Loading report…";
   renderReportList();
   try {
     const data = await api(`/api/reports/${encodeURIComponent(requestedId)}`);
-    if (state.selectedReport !== requestedId) return;
+    if (state.selectedReport !== requestedId || generation !== state.stockReportGeneration) return;
     state.stockReport = data;
     $("#repExportPdf").disabled = !data.markdown;
     $("#repTitle").textContent = data.meta.ticker;
     $("#repMeta").innerHTML = `${data.meta.rating ? `${ratingMarkup(data.meta.rating)} · ` : ""}
       analysis ${esc(data.meta.analysis_date || "—")} · generated ${esc(data.meta.generated || "—")}`;
-    renderMarkdown($("#repMd"), data.markdown || "");
+    renderStockReport(data);
   } catch (err) {
-    if (state.selectedReport === requestedId) showToast(err.message, "danger");
+    if (state.selectedReport === requestedId && generation === state.stockReportGeneration) {
+      $("#repMeta").textContent = "Could not load report.";
+      $("#repMd").textContent = "Report unavailable. Select another report or try again.";
+      showToast(err.message, "danger");
+    }
   }
 });
 
 /* ---------- fund manager ---------- */
-async function loadFund(path) {
-  const data = path
-    ? await api(`/api/fund-manager/at?path=${encodeURIComponent(path)}`)
-    : await api("/api/fund-manager");
-  state.fund = data;
-  if (!path) {
-    $("#fmDate").innerHTML = (data.history || []).map((h) => {
-      const id = h.path || h.date;
-      const label = `${id}${h.kind === "snapshot" ? " snapshot" : ""}`;
-      return `<option value="${esc(id)}" ${id === (data.path || data.date) ? "selected" : ""}>${esc(label)}</option>`;
-    }).join("") || `<option value="">No runs</option>`;
-    $("#fmHistory").innerHTML = (data.history || []).map((h) => `
-      <div class="ar-list__item" data-path="${esc(h.path || h.date)}">
-        <div><strong>${esc(h.path || h.date)}</strong>
-      <div class="ar-list__meta">${esc([h.kind, h.review_outcome === "incomplete" && "review incomplete", h.review_outcome === "snapshot" && "quantitative snapshot", h.has_json && "json", h.has_stats && "stats"].filter(Boolean).join(" · "))}</div>
-        </div>
-      </div>`).join("") || `<div class="ar-muted">No history</div>`;
+function renderFundHistory(history, selectedPath) {
+  const focusedPath = document.activeElement?.dataset?.path;
+  const status = $("#fmStatusFilter").value;
+  const date = $("#fmDate").value;
+  const rows = (history || []).filter((run) => {
+    const runDate = String(run.path || run.date || "").slice(0, 10);
+    const outcome = run.review_outcome === "incomplete" ? "incomplete"
+      : run.review_outcome === "snapshot" || run.kind === "snapshot" ? "snapshot"
+      : run.review_outcome === "complete" ? "complete" : "unknown";
+    return (!date || date === runDate) && (!status || status === outcome);
+  });
+  $("#fmHistory").innerHTML = rows.map((run) => {
+    const id = run.path || run.date;
+    const outcome = run.review_outcome === "incomplete" ? "Review incomplete"
+      : run.review_outcome === "snapshot" || run.kind === "snapshot" ? "Quantitative snapshot"
+      : run.review_outcome === "complete" ? "Completed review" : "Outcome unknown";
+    return `<button class="ar-list__item" type="button" aria-pressed="${id === selectedPath}" data-path="${esc(id)}">
+      <span><strong>${esc(id)}</strong><span class="ar-list__meta">${esc(outcome)}</span></span>
+    </button>`;
+  }).join("") || `<div class="ar-muted">No runs match this status</div>`;
+  if (focusedPath) $("#fmHistory").querySelector(`[data-path="${CSS.escape(focusedPath)}"]`)?.focus({ preventScroll: true });
+}
+
+function setFundTab(id) {
+  for (const panel of document.querySelectorAll("[data-fm-panel]")) {
+    panel.classList.toggle("hidden", panel.dataset.fmPanel !== id);
+    if (panel.dataset.fmPanel === id) panel.setAttribute("aria-labelledby", `fmTabs-${id}`);
   }
-  $("#fmSub").textContent = data.path ? `Plan ${data.path}` : "No fund manager output yet";
+}
+
+async function loadFund(path) {
+  const generation = ++state.fundLoadGeneration;
+  const requestedPath = path || null;
+  state.selectedFundPath = requestedPath;
+  state.fund = null;
+  $("#fmExportPdf").disabled = true;
+  setFundTab("summary");
+  $("#fmSummary").textContent = "Loading report…";
+  renderFundHistory(state.fundHistory, state.selectedFundPath);
+  $("#fmTabs").replaceChildren();
+  $("#fmReportTitle").textContent = "Loading report…";
+  const previousRun = state.fundHistory.find((run) => (run.path || run.date) === requestedPath);
+  const previousStatus = previousRun?.review_outcome === "incomplete" ? "incomplete review"
+    : previousRun?.review_outcome === "snapshot" || previousRun?.kind === "snapshot" ? "quantitative snapshot"
+    : previousRun?.review_outcome === "complete" ? "completed review" : "run";
+  $("#fmSub").textContent = requestedPath ? `Loading ${previousStatus} · ${requestedPath}` : "Loading latest fund manager run";
+  let data;
+  try {
+    data = requestedPath
+      ? await api(`/api/fund-manager/at?path=${encodeURIComponent(requestedPath)}`)
+      : await api("/api/fund-manager");
+  } catch (err) {
+    if (generation === state.fundLoadGeneration) {
+      $("#fmReportTitle").textContent = "Report unavailable";
+      $("#fmSub").textContent = "Could not load selected run";
+      $("#fmSummary").textContent = "Run report could not be loaded. Select another run or try again.";
+      $("#fmMd").textContent = "";
+      showToast(err.message, "danger");
+    }
+    return;
+  }
+  if (generation !== state.fundLoadGeneration) return;
+  state.fund = data;
+  state.selectedFundPath = data.path || data.date || null;
+  state.fundHistory = data.history || state.fundHistory;
+  const selectedDate = $("#fmDate").value;
+  const dates = [...new Set(state.fundHistory.map((run) => String(run.path || run.date || "").slice(0, 10)).filter(Boolean))].sort().reverse();
+  $("#fmDate").innerHTML = `<option value="">All dates</option>${dates.map((date) => `<option value="${esc(date)}">${esc(date)}</option>`).join("")}`;
+  $("#fmDate").value = dates.includes(selectedDate) ? selectedDate : "";
+  renderFundHistory(state.fundHistory, state.selectedFundPath);
+  const runStatus = data.review_outcome === "incomplete" ? "Review incomplete"
+    : data.review_outcome === "snapshot" || data.kind === "snapshot" ? "Quantitative snapshot"
+    : data.review_outcome === "complete" ? "Completed review" : "Outcome unknown";
+  $("#fmSub").textContent = `${runStatus}${data.path ? ` · ${data.path}` : ""}`;
   const trades = data.validated_trades || data.trades || [];
   $("#fmTrades tbody").innerHTML = globalThis.argusRenderFundTrades(trades, {
     esc, qty, price, moneyLevel, ratingMarkup, actionClass,
@@ -1315,7 +1483,19 @@ async function loadFund(path) {
       ${policySummary ? ` · ${esc(policySummary)}` : ""}</p>
     ${warns ? `<ul>${warns}</ul>` : ""}`;
   renderMarkdown($("#fmMd"), data.markdown || "");
+  const fundSections = splitTopLevelSections(data.markdown || "", /^.+$/);
+  const reviewStatusIndex = fundSections.findIndex((section) => /^Review status$/i.test(section.title));
+  const decisionSections = reviewStatusIndex < 0 ? fundSections : fundSections.slice(0, reviewStatusIndex);
+  const riskSections = decisionSections.filter((section) => /^(?:Key risks|Data gaps|What would change my mind|Stops and levels|Portfolio risk committee debate)$/i.test(section.title));
+  const evidenceSections = decisionSections.filter((section) => /^(?:Instrument research coverage|Appendix [A-Z](?:\s|$))/i.test(section.title));
+  renderMarkdown($("#fmRiskMd"), riskSections.map((section) => section.markdown).join("\n\n") || "No separate risk notes are available for this run.");
+  renderMarkdown($("#fmEvidenceMd"), evidenceSections.map((section) => section.markdown).join("\n\n") || "No research coverage or appendices are available for this run.");
+  $("#fmReportTitle").textContent = data.path || data.date || "Fund Manager report";
   $("#fmExportPdf").disabled = !data.markdown;
+  const tabs = [["summary", "Summary"], ["trades", "Trades"], ["context", "Decision Context"], ["risk", "Risk Review"]];
+  if (evidenceSections.length) tabs.push(["evidence", "Evidence and appendices"]);
+  tabs.push(["full", "Full report"]);
+  setupReportTabs($("#fmTabs"), null, tabs, "summary", setFundTab);
 }
 
 function renderUnvalidatedOutputs(outputs, { esc, marked, DOMPurify }) {
@@ -1356,11 +1536,11 @@ $("#repExportPdf").addEventListener("click", () => exportReportPdf("stock"));
 $("#fmExportPdf").addEventListener("click", () => exportReportPdf("fund"));
 $("#themeExportPdf").addEventListener("click", () => exportReportPdf("themes"));
 
-$("#fmDate").addEventListener("change", (e) => loadFund(e.target.value).catch((err) => showToast(err.message, "danger")));
+$("#fmDate").addEventListener("change", () => renderFundHistory(state.fundHistory, state.selectedFundPath));
+$("#fmStatusFilter").addEventListener("change", () => renderFundHistory(state.fundHistory, state.selectedFundPath));
 $("#fmHistory").addEventListener("click", (e) => {
   const it = e.target.closest("[data-path]");
   if (!it) return;
-  $("#fmDate").value = it.dataset.path;
   loadFund(it.dataset.path).catch((err) => showToast(err.message, "danger"));
 });
 

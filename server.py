@@ -460,6 +460,36 @@ def _list_reports() -> list[dict]:
     return items
 
 
+def _current_report_themes() -> dict[str, list[str]]:
+    """Current theme memberships for report filtering, independent of saved reports."""
+    themes_by_ticker: dict[str, set[str]] = {}
+    themes_path = ADDONS / "fund_manager" / "themes.json"
+    try:
+        payload = json.loads(themes_path.read_text(encoding="utf-8"))
+        groups = payload.get("themes", {}) if isinstance(payload, dict) else {}
+        if isinstance(groups, dict):
+            for theme, tickers in groups.items():
+                if not isinstance(theme, str) or not theme.strip() or not isinstance(tickers, list):
+                    continue
+                for ticker in tickers:
+                    if isinstance(ticker, str) and ticker.strip():
+                        themes_by_ticker.setdefault(ticker.strip().upper(), set()).add(theme.strip())
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+    try:
+        watchlist = _saved_watchlist_items()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, HTTPException):
+        watchlist = []
+    for row in watchlist:
+        ticker = str(row.get("ticker") or "").strip().upper()
+        theme = row.get("theme")
+        if ticker and isinstance(theme, str) and theme.strip():
+            themes_by_ticker.setdefault(ticker, set()).add(theme.strip())
+
+    return {ticker: sorted(themes) for ticker, themes in themes_by_ticker.items()}
+
+
 def _run_meta_path(run_id: str) -> Path:
     return RUNS_DIR / run_id / "meta.json"
 
@@ -1979,6 +2009,9 @@ def moomoo_apply(body: TigerApplyRequest, request: Request):
 @app.get("/api/reports")
 def reports(ticker: Optional[str] = None):
     items = _list_reports()
+    themes_by_ticker = _current_report_themes()
+    for item in items:
+        item["current_themes"] = themes_by_ticker.get(item["ticker"].upper(), [])
     if ticker:
         t = _safe_ticker(ticker)
         items = [i for i in items if i["ticker"].upper() == t]

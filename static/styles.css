@@ -47,6 +47,38 @@
   gap: var(--argus-space-3);
 }
 .ar-field--filter { width: 240px; max-width: 100%; }
+.ar-report-filters { display: flex; flex-wrap: wrap; gap: var(--argus-space-3); }
+.ar-report-layout {
+  display: grid;
+  grid-template-columns: minmax(16rem, 0.34fr) minmax(0, 1fr);
+  gap: var(--argus-gap);
+  align-items: start;
+}
+.ar-report-layout--fund { grid-template-columns: minmax(17rem, 0.32fr) minmax(0, 1fr); }
+.ar-report-history { min-width: 0; position: sticky; top: var(--argus-space-3); }
+.ar-report-history .ar-list { max-height: min(70vh, 48rem); }
+.ar-report-detail { min-width: 0; }
+.ar-report-detail > .ar-card__header { display: flex; align-items: center; justify-content: space-between; gap: var(--argus-space-3); }
+.ar-report-tabs { display: flex; gap: var(--argus-space-1); overflow-x: auto; border-bottom: 1px solid var(--argus-border); }
+.ar-report-tab {
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: var(--argus-space-2) var(--argus-space-3);
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--argus-text-2);
+  font: inherit;
+  cursor: pointer;
+}
+.ar-report-tab[aria-selected="true"] { border-bottom-color: var(--argus-brand); color: var(--argus-text); font-weight: var(--argus-weight-semibold); }
+.ar-report-tab:focus-visible, .ar-report-history .ar-list__item:focus-visible { outline: 3px solid var(--argus-brand); outline-offset: 2px; }
+.ar-report-panel { min-width: 0; }
+.ar-report-reader .ar-md, .ar-report-panel .ar-md { max-height: none; min-width: 0; }
+.ar-report-history .ar-list__item { width: 100%; min-height: 56px; border-radius: var(--argus-radius-md); }
+.ar-report-history .ar-list__meta { display: block; }
+.ar-report-filters .ar-field { width: min(240px, 100%); }
+.ar-report-tabs { scrollbar-width: thin; }
 
 /* Purpose-first Runs draft. Uses existing Argus surfaces, type and color tokens. */
 .ar-run-chooser,
@@ -187,7 +219,7 @@
   text-align: left;
 }
 .ar-list__item:hover { background: var(--argus-surface-hover); }
-.ar-list__item[aria-selected="true"] {
+.ar-list__item[aria-selected="true"], .ar-list__item[aria-pressed="true"] {
   background: var(--argus-brand-subtle);
   border-color: var(--argus-border);
   box-shadow: inset 3px 0 0 var(--argus-brand);
@@ -599,6 +631,10 @@
 @media (max-width: 959px) {
   .ar-date-row { grid-template-columns: 1fr; }
   .ar-field--filter { width: 100%; }
+  .ar-report-layout, .ar-report-layout--fund { grid-template-columns: minmax(0, 1fr); }
+  .ar-report-history { position: static; }
+  .ar-report-history .ar-list { max-height: 16rem; }
+  .ar-report-detail > .ar-card__header { align-items: flex-start; flex-wrap: wrap; }
 }
 #runSpend.is-over { color: var(--argus-warn); }
 #tab-portfolio .ar-card__header:has(#pfSleeve) { flex-wrap: wrap; align-items: flex-start; }
