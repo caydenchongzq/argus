@@ -235,10 +235,29 @@ const previewContext = {
       && this.runDraftPreviewGeneration === generation;
   },
   showRunSubmissionError() {}, showToast() {}, moneyLevel() { return "$0.00"; },
+  esc(value) { return String(value).replaceAll("<", "&lt;"); },
   $() { return new Element(); },
   RunDraft,
 };
 vm.runInNewContext(appSource.slice(previewStart, previewEnd), previewContext);
+const confirmation = previewContext.renderRunConfirmation({
+  mode: "ANL+REV", fresh_analysis_tickers: ["AAA", "BBB"],
+  portfolio_review_context_tickers: ["AAA", "BBB", "CCC"],
+  portfolio_report_inputs: { CCC: { status: "excluded_by_since", analysis_date: "2026-11-01" } },
+  stages: [{ name: "<portfolio review>" }],
+  cost_estimate: { amount_usd: 2, note: "Local planning assumptions" },
+  spending_controls: { weekly_budget_enabled: false, spent_usd: 0 },
+}, { paid: true });
+assert.match(confirmation, /Fresh research<\/dt><dd>AAA, BBB/);
+assert.match(confirmation, /Whole portfolio · 3 tickers/);
+assert.match(confirmation, /Weekly spending check<\/dt><dd>Disabled/);
+assert.match(confirmation, /<details[^>]*><summary>Scope and saved research/);
+assert.match(confirmation, /excluded by since · 2026-11-01/);
+assert.match(confirmation, /&lt;portfolio review>/);
+assert.doesNotMatch(confirmation, /<portfolio review>|<details[^>]*\bopen\b/);
+const freeConfirmation = previewContext.renderRunConfirmation({ mode: "snapshot" }, { paid: false });
+assert.match(freeConfirmation, /No paid model calls/);
+assert.doesNotMatch(freeConfirmation, /Weekly spending check/);
 // Run manifest held across a page switch and return must not open or stage confirmation.
 const delayedRun = previewContext.prepareRunPreview({ tickers: ["NVDA"] }, { draftRevision: 41, previewGeneration: 0 });
 assert.equal(pendingRequests.at(-1).endpoint, "/api/runs/manifest");

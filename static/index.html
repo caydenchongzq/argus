@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/static/argus-brand/assets/logo/apple-touch-icon-180.png" />
   <link rel="stylesheet" href="/static/argus-brand/tokens.css" />
   <link rel="stylesheet" href="/static/argus-brand/components.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=stock-profile-4" />
+  <link rel="stylesheet" href="/static/styles.css?v=trade-table-1-stock-profile-4" />
   <script src="/static/theme.js"></script>
   <!-- marked 15.0.12, DOMPurify 3.2.4, Chart.js 4.4.7. Pinned local copies, not the CDN. -->
   <script src="/static/vendor/purify.min.js"></script>
@@ -276,13 +276,40 @@
         </section>
         <section class="ar-report-panel hidden" id="fmPanelTrades" role="tabpanel" data-fm-panel="trades">
         <section class="ar-card ar-card--flush">
-          <div class="ar-card__header"><h2 class="ar-card__title">Trades</h2></div>
+          <div class="ar-card__header ar-fm-trade-header">
+            <h2 class="ar-card__title">Trades</h2>
+            <div class="ar-fm-trade-filters" aria-label="Filter trades">
+              <div class="ar-field">
+                <label class="ar-label" for="fmTradeSearch">Ticker</label>
+                <input class="ar-input" id="fmTradeSearch" type="search" autocomplete="off" placeholder="All tickers" />
+              </div>
+              <div class="ar-field">
+                <label class="ar-label" for="fmTradeStatus">Status</label>
+                <select class="ar-select" id="fmTradeStatus"><option value="">All statuses</option></select>
+              </div>
+              <div class="ar-field">
+                <label class="ar-label" for="fmTradeAction">Action</label>
+                <select class="ar-select" id="fmTradeAction"><option value="">All actions</option></select>
+              </div>
+              <button class="ar-btn" id="fmTradeReset" type="button">Reset</button>
+            </div>
+          </div>
           <div class="ar-table-wrap">
             <table class="ar-table" id="fmTrades">
               <thead>
                 <tr>
-                  <th>Status</th><th>Account</th><th>Ticker</th><th>Action</th><th class="ar-num">Requested</th><th class="ar-num">Target</th><th class="ar-num">Effective</th>
-                  <th>Intent</th><th>Horizon</th><th class="ar-num">Est. price</th><th class="ar-num">Fee</th><th class="ar-num">Cash effect</th><th>Reason / condition</th><th>Agent</th><th>Rationale</th>
+                  <th data-fm-sort="status" aria-sort="none"><button class="ar-fm-sort" type="button">Status<span aria-hidden="true"></span></button></th>
+                  <th data-fm-sort="account" aria-sort="none"><button class="ar-fm-sort" type="button">Account<span aria-hidden="true"></span></button></th>
+                  <th data-fm-sort="ticker" aria-sort="none"><button class="ar-fm-sort" type="button">Ticker<span aria-hidden="true"></span></button></th>
+                  <th data-fm-sort="action" aria-sort="none"><button class="ar-fm-sort" type="button">Action<span aria-hidden="true"></span></button></th>
+                  <th class="ar-num" data-fm-sort="requested" aria-sort="none"><button class="ar-fm-sort" type="button">Requested<span aria-hidden="true"></span></button></th>
+                  <th class="ar-num" data-fm-sort="target" aria-sort="none"><button class="ar-fm-sort" type="button">Target<span aria-hidden="true"></span></button></th>
+                  <th class="ar-num" data-fm-sort="effective" aria-sort="none"><button class="ar-fm-sort" type="button">Effective<span aria-hidden="true"></span></button></th>
+                  <th data-fm-sort="intent" aria-sort="none"><button class="ar-fm-sort" type="button">Intent<span aria-hidden="true"></span></button></th>
+                  <th>Horizon</th><th class="ar-num" data-fm-sort="price" aria-sort="none"><button class="ar-fm-sort" type="button">Est. price<span aria-hidden="true"></span></button></th>
+                  <th class="ar-num" data-fm-sort="fee" aria-sort="none"><button class="ar-fm-sort" type="button">Fee<span aria-hidden="true"></span></button></th>
+                  <th class="ar-num" data-fm-sort="cash" aria-sort="none"><button class="ar-fm-sort" type="button">Cash effect<span aria-hidden="true"></span></button></th>
+                  <th>Reason / condition</th><th>Agent</th><th>Rationale</th>
                 </tr>
               </thead>
               <tbody></tbody>
@@ -574,22 +601,24 @@
       </div>
     </div>
     <div class="ar-dialog__body">
-      <p id="confirmText"></p>
+      <div id="confirmText"></div>
+    </div>
+    <div class="ar-confirm-footer">
       <label class="ar-check hidden" id="confirmConsentWrap">
         <input type="checkbox" id="confirmConsent" />
         <span>I understand this can spend OpenRouter credits.</span>
       </label>
-    </div>
-    <div class="ar-dialog__actions">
-      <div class="ar-btn-group ar-btn-group--equal">
-        <button type="button" class="ar-btn ar-btn--ghost" id="confirmCancel">
-          <svg class="ar-btn__icon" aria-hidden="true"><use href="/static/argus-brand/assets/icons/argus-icons.svg#x"/></svg>
-          <span class="ar-btn__label">Cancel</span>
-        </button>
-        <button type="button" class="ar-btn ar-btn--primary" id="confirmGo">
-          <svg class="ar-btn__icon" aria-hidden="true"><use href="/static/argus-brand/assets/icons/argus-icons.svg#play"/></svg>
-          <span class="ar-btn__label">Start run</span>
-        </button>
+      <div class="ar-dialog__actions">
+        <div class="ar-btn-group ar-btn-group--equal">
+          <button type="button" class="ar-btn ar-btn--ghost" id="confirmCancel" autofocus>
+            <svg class="ar-btn__icon" aria-hidden="true"><use href="/static/argus-brand/assets/icons/argus-icons.svg#x"/></svg>
+            <span class="ar-btn__label">Cancel</span>
+          </button>
+          <button type="button" class="ar-btn ar-btn--primary" id="confirmGo">
+            <svg class="ar-btn__icon" aria-hidden="true"><use href="/static/argus-brand/assets/icons/argus-icons.svg#play"/></svg>
+            <span class="ar-btn__label">Start run</span>
+          </button>
+        </div>
       </div>
     </div>
   </dialog>
@@ -649,8 +678,8 @@
   <script src="/static/tiger-preview-guard.js?v=broker-preview-guard-2"></script>
   <script src="/static/formatters.js"></script>
   <script src="/static/portfolio-holdings-render.js"></script>
-  <script src="/static/fund-trade-render.js?v=fund-context-1"></script>
+  <script src="/static/fund-trade-render.js?v=trade-table-1"></script>
   <script src="/static/run-draft.js?v=runs-draft-1"></script>
-  <script src="/static/app.js?v=stock-profile-5"></script>
+  <script src="/static/app.js?v=trade-table-1-stock-profile-5"></script>
 </body>
 </html>

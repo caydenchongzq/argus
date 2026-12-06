@@ -8,6 +8,16 @@ require("./static/fund-trade-render.js");
 
 const render = globalThis.argusRenderFundTrades;
 assert.equal(typeof render, "function");
+const sortValue = globalThis.argusFundTradeSortValue;
+assert.equal(typeof sortValue, "function");
+assert.equal(sortValue({ requested_shares: 0, shares: 8 }, "requested"), 0);
+assert.equal(sortValue({ proposed_shares: "2.5" }, "requested"), 2.5);
+assert.equal(sortValue({ calc_price: null, est_price: 11 }, "price"), 11);
+assert.equal(sortValue({ cash_delta_usd: -3 }, "cash"), -3);
+assert.equal(sortValue({ cash_delta_usd: "not available" }, "cash"), null);
+assert.equal(sortValue({ status: " Accepted " }, "status"), "Accepted");
+assert.equal(sortValue({ account: "Trading" }, "account"), "Trading");
+assert.equal(sortValue({ ticker: "   " }, "ticker"), null);
 const format = {
   esc: (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({
     "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
@@ -58,13 +68,18 @@ assert.match(legacy, /<td class="ar-num">—<\/td>/);
 const contract = render([
   { status: "deferred", account_id: "A1", ticker: "AAA", action: "buy", requested_shares: 8,
     target_shares: 20, effective_shares: 0, execution_intent: "deferred", review_horizon: "6 months",
-    condition: "Close above $100", change_reason: "Wait for evidence", sizing_rationale: "Build toward target" },
+    reason: "Deferred this review", condition: "Close above $100", change_reason: "Wait for evidence",
+    sizing_rationale: "Build toward target. ".repeat(10) + "<full rationale>" },
 ], format);
 assert.match(contract, /deferred/);
 assert.match(contract, /20<\/td>/);
 assert.match(contract, /6 months/);
-assert.match(contract, /Close above \$100/);
-assert.match(contract, /Build toward target/);
+assert.match(contract, /<summary><span>Close above \$100<\/span><\/summary>/);
+assert.match(contract, /<strong>Reason:<\/strong> Deferred this review/);
+assert.match(contract, /<strong>Change reason:<\/strong> Wait for evidence/);
+assert.match(contract, /<strong>Rationale:<\/strong> Build toward target[^<]+&lt;full rationale&gt;/);
+assert.doesNotMatch(contract, /<details[^>]*\bopen\b/);
+assert.match(rows, /class="ar-trade-note-cell ar-subtle">Within policy<\/td>/);
 
 const app = fs.readFileSync("static/app.js", "utf8");
 const policySummary = globalThis.argusRenderTradePolicy({
@@ -76,7 +91,7 @@ assert.match(policySummary, /residual guideline \$1,500\.00/);
 assert.equal(globalThis.argusRenderTradePolicy(null, format), "");
 assert.match(app, /argusRenderTradePolicy\(data\.trade_policy/);
 assert.match(app, /data\.validated_trades \|\| data\.trades \|\| \[\]/);
-assert.match(app, /argusRenderFundTrades\(trades/);
+assert.match(app, /loadFundTradeRows\(trades\)/);
 assert.match(app, /review_outcome === "incomplete"/);
 assert.match(app, /fmUnvalidatedCard/);
 const rawStart = app.indexOf("function renderUnvalidatedOutputs(");
@@ -91,6 +106,14 @@ assert.match(app, /renderUnvalidatedOutputs\(rawOutputs, \{ esc, marked, DOMPuri
 assert.match(app, /unvalidated_outputs/);
 assert.match(app, /raw model output|raw model output/i);
 assert.match(app, /argusRenderFundContext\(/);
+assert.match(app, /argusFundTradeSortValue\(left\.trade, key\)/);
+assert.match(app, /No trades match these filters/);
+assert.match(app, /fmTradeReset/);
+assert.match(app, /aria-sort/);
+for (const key of ["status", "account", "ticker", "action", "requested", "target", "effective", "intent", "price", "fee", "cash"]) {
+  assert.match(fs.readFileSync("static/index.html", "utf8"), new RegExp(`data-fm-sort="${key}"`));
+}
+assert.match(fs.readFileSync("static/index.html", "utf8"), /Cash effect<span aria-hidden="true"><\/span>/);
 const fundContext = globalThis.argusRenderFundContext({
   baseline_status: "matched", prior_run_id: "2026-11-14/run-1", prior_report_date: "2026-11-14",
   prior_decision_summary: "<earlier rationale>", prior_cash_decision: { target_cash_pct: 10 },
@@ -111,6 +134,9 @@ assert.match(fundContext, /&lt;legacy&gt;/);
 assert.doesNotMatch(fundContext, /<legacy>/);
 assert.match(fundContext, /Hypothetical after/);
 assert.match(fundContext, /legacy/);
-assert.match(fs.readFileSync("static/index.html", "utf8"), /fund-context-1/);
+const html = fs.readFileSync("static/index.html", "utf8");
+assert.match(html, /styles\.css\?v=trade-table-1/);
+assert.match(html, /fund-trade-render\.js\?v=trade-table-1/);
+assert.match(html, /app\.js\?v=trade-table-1/);
 
 console.log("argus fund manager UI offline check: ok (statuses, explicit empty, legacy, nulls, escaped text)");

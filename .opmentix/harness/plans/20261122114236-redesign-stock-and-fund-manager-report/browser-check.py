@@ -286,7 +286,7 @@ def check_fund(page):
     expect(page.locator("#fmTrades")).to_be_hidden()
     expect(page.locator("#fmExportPdf")).to_be_disabled()
     page.unroute("**/api/fund-manager/at?*")
-    status = page.get_by_label("Status", exact=True)
+    status = page.locator("#fmStatusFilter")
     status.select_option(label="Incomplete review")
     expect(run(OLD_FUND)).to_have_count(0)
     run(INCOMPLETE).click()

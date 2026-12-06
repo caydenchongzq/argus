@@ -29,6 +29,8 @@ const state = {
   latestByTicker: {},
   fund: null,
   fundHistory: [],
+  fundTradeRows: [],
+  fundTradeSort: null,
   themeReport: null,
   runs: [],
   flags: {},
@@ -1785,6 +1787,88 @@ $("#repList").addEventListener("click", async (e) => {
 });
 
 /* ---------- fund manager ---------- */
+function renderFundTrades() {
+  const search = $("#fmTradeSearch").value.trim().toLocaleLowerCase();
+  const status = $("#fmTradeStatus").value;
+  const action = $("#fmTradeAction").value;
+  const visible = state.fundTradeRows.map((trade, index) => ({ trade, index })).filter(({ trade }) => {
+    const ticker = String(trade.ticker || "").toLocaleLowerCase();
+    return (!search || ticker.includes(search))
+      && (!status || String(trade.status || "") === status)
+      && (!action || String(trade.action || "") === action);
+  });
+  if (state.fundTradeSort) {
+    const { key, direction } = state.fundTradeSort;
+    const multiplier = direction === "ascending" ? 1 : -1;
+    visible.sort((left, right) => {
+      const a = globalThis.argusFundTradeSortValue(left.trade, key);
+      const b = globalThis.argusFundTradeSortValue(right.trade, key);
+      if (a == null || b == null) {
+        if (a == null && b == null) return left.index - right.index;
+        return a == null ? 1 : -1;
+      }
+      const comparison = typeof a === "number"
+        ? a - b
+        : String(a).localeCompare(String(b), undefined, { numeric: true, sensitivity: "base" });
+      return comparison === 0 ? left.index - right.index : comparison * multiplier;
+    });
+  } else {
+    visible.sort((left, right) => left.index - right.index);
+  }
+  const emptyMessage = state.fundTradeRows.length
+    ? "No trades match these filters"
+    : "No trades in this run";
+  $("#fmTrades tbody").innerHTML = globalThis.argusRenderFundTrades(visible.map(({ trade }) => trade), {
+    esc, qty, price, moneyLevel, ratingMarkup, actionClass, emptyMessage,
+  });
+  for (const header of document.querySelectorAll("#fmTrades thead [data-fm-sort]")) {
+    const active = state.fundTradeSort?.key === header.dataset.fmSort;
+    header.setAttribute("aria-sort", active ? state.fundTradeSort.direction : "none");
+  }
+}
+
+function resetFundTradeFilters() {
+  $("#fmTradeSearch").value = "";
+  $("#fmTradeStatus").value = "";
+  $("#fmTradeAction").value = "";
+}
+
+function loadFundTradeRows(trades) {
+  state.fundTradeRows = Array.isArray(trades) ? trades : [];
+  state.fundTradeSort = null;
+  resetFundTradeFilters();
+  for (const [selector, key, label] of [
+    ["#fmTradeStatus", "status", "All statuses"],
+    ["#fmTradeAction", "action", "All actions"],
+  ]) {
+    const options = [...new Set(state.fundTradeRows
+      .map((trade) => trade[key])
+      .filter((value) => typeof value === "string" && value.trim()))]
+      .sort((left, right) => left.localeCompare(right, undefined, { numeric: true, sensitivity: "base" }));
+    $(selector).innerHTML = `<option value="">${label}</option>${options.map((value) =>
+      `<option value="${esc(value)}">${esc(value)}</option>`).join("")}`;
+  }
+  renderFundTrades();
+}
+
+$("#fmTradeSearch").addEventListener("input", renderFundTrades);
+$("#fmTradeStatus").addEventListener("change", renderFundTrades);
+$("#fmTradeAction").addEventListener("change", renderFundTrades);
+$("#fmTradeReset").addEventListener("click", () => {
+  resetFundTradeFilters();
+  state.fundTradeSort = null;
+  renderFundTrades();
+});
+$("#fmTrades thead").addEventListener("click", (event) => {
+  const header = event.target.closest("[data-fm-sort]");
+  if (!header) return;
+  const current = state.fundTradeSort;
+  const direction = current?.key === header.dataset.fmSort && current.direction === "ascending"
+    ? "descending" : "ascending";
+  state.fundTradeSort = { key: header.dataset.fmSort, direction };
+  renderFundTrades();
+});
+
 function renderFundHistory(history, selectedPath) {
   const focusedPath = document.activeElement?.dataset?.path;
   const status = $("#fmStatusFilter").value;
@@ -1860,9 +1944,7 @@ async function loadFund(path) {
     : data.review_outcome === "complete" ? "Completed review" : "Outcome unknown";
   $("#fmSub").textContent = `${runStatus}${data.path ? ` · ${data.path}` : ""}`;
   const trades = data.validated_trades || data.trades || [];
-  $("#fmTrades tbody").innerHTML = globalThis.argusRenderFundTrades(trades, {
-    esc, qty, price, moneyLevel, ratingMarkup, actionClass,
-  });
+  loadFundTradeRows(trades);
 
   const d = data.decision || {};
   $("#fmDecisionContext").innerHTML = globalThis.argusRenderFundContext(
@@ -2327,44 +2409,91 @@ function discardStaleRunDraftPreview(message) {
   return false;
 }
 
+function renderRunConfirmation(manifest, { paid, scoutMode, selectedSectors = [] }) {
+  const list = (values) => values.length ? values.join(", ") : "None";
+  const rows = (values) => values.filter(([, value]) => value != null && value !== "")
+    .map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join("");
+  const details = (label, content) => content
+    ? `<details class="ar-confirm-details"><summary>${esc(label)}</summary><div>${content}</div></details>`
+    : "";
+  const notes = (values) => values.filter(Boolean).map((value) => `<p>${esc(value)}</p>`).join("");
+  const summary = (values) => `<dl class="ar-dialog__summary ar-confirm-summary">${rows(values)}</dl>`;
+  const items = (values) => values.length ? `<ul>${values.map((value) => `<li>${esc(value)}</li>`).join("")}</ul>` : "";
+  const scope = manifest.model_scope || {};
+  const fresh = manifest.fresh_analysis_tickers || [];
+  const portfolio = manifest.portfolio_review_context_tickers || [];
+  const reviewsPortfolio = ["REV", "ANL+REV"].includes(manifest.mode);
+  const estimate = manifest.cost_estimate || {};
+  const spending = manifest.spending_controls || {};
+  const stages = manifest.stages || [];
+  const modeTitle = ({
+    ANL: "Research selected tickers", "ANL+REV": "Research + portfolio review",
+    REV: "Review portfolio", snapshot: "Refresh prices & portfolio metrics",
+  })[manifest.mode] || "Portfolio workflow";
+  const scout = scoutMode === "weekly";
+  const sectorNames = (scope.selected_sector_etfs || []).map((item) => `${item.ticker} · ${item.sector}`);
+  const primary = scoutMode ? [
+    ["Run", scout ? "Find watchlist ideas" : "Screen the market"],
+    ["Sectors", list(sectorNames.length ? sectorNames : selectedSectors)],
+    ["Scout model", paid ? manifest.model?.model || "Configured scout model" : null],
+  ] : [
+    ["Run", modeTitle],
+    ["Market date", manifest.analysis_date],
+    ["Fresh research", fresh.length > 8 ? `${fresh.length} selected tickers` : fresh.length ? list(fresh) : null],
+    ["Portfolio review", reviewsPortfolio ? `Whole portfolio · ${portfolio.length} tickers` : null],
+    ["Holding report cutoff", manifest.since],
+  ];
+  const cost = paid
+    ? summary([
+      [scout ? "Estimated cost" : "Planning amount", estimate.amount_usd == null ? "Unavailable" : moneyLevel(estimate.amount_usd)],
+      ["Weekly spending check", spending.weekly_budget_enabled === false ? "Disabled"
+        : spending.weekly_budget_usd == null ? "Enabled" : moneyLevel(spending.weekly_budget_usd)],
+      ["Spent this week", spending.spent_usd == null ? "Unavailable" : moneyLevel(spending.spent_usd)],
+    ]) + `<p class="ar-caption">${scout ? "Actual provider charges may differ." : "Uses budget assumptions. Actual provider charges depend on usage."}</p>`
+    : '<p class="ar-caption">No paid model calls.</p>';
+
+  const sources = Object.entries(manifest.portfolio_report_inputs || {}).map(([ticker, source]) =>
+    [ticker, [String(source.status || "unknown").replaceAll("_", " "), source.analysis_date].filter(Boolean).join(" · ")]);
+  const scopeDetails = scoutMode ? details("Scope details", summary([
+    ["Current holdings", list(scope.holdings || [])],
+    ["Saved watchlist candidates", list(scope.saved_candidates || [])],
+    ["Possible new tickers", scope.dynamic_discovery?.maximum_stock_tickers == null ? null
+      : `Up to ${scope.dynamic_discovery.maximum_stock_tickers} · ${scope.dynamic_discovery.max_stock_tickers_per_sector || 20} per sector`],
+  ]) + notes([scope.dynamic_discovery?.note])) : details(portfolio.length ? "Scope and saved research" : "Selected tickers",
+    (fresh.length > 8 || portfolio.length ? summary([
+      ["Fresh research", fresh.length > 8 ? list(fresh) : null],
+      ["Portfolio tickers", portfolio.length ? list(portfolio) : null],
+    ]) : "")
+      + (sources.length ? summary(sources) : ""));
+
+  const seats = new Map();
+  for (const stage of stages) {
+    for (const seat of [stage.seat, ...(stage.seats || []), ...(stage.configured_seats || [])]) {
+      if (seat?.id && seat.model) seats.set(seat.id, [seat.label || seat.id,
+        `${seat.model} · ${typeof seat.max_tokens_setting === "number"
+          ? `${seat.max_tokens_setting} max tokens`
+          : seat.max_tokens_setting || (seat.max_tokens ? `${seat.max_tokens} max tokens` : "runtime default")}`]);
+    }
+  }
+  if (scout && manifest.model?.model) seats.set("scout", [manifest.model.label || "Scout",
+    `${manifest.model.model}${manifest.model.max_tokens ? ` · ${manifest.model.max_tokens} max tokens` : ""}`]);
+  const pricing = manifest.model_price_inventory || {};
+  const rates = (pricing.rates || []).map((rate) => [rate.id, `$${rate.usd_per_mtok_in ?? "?"} input / $${rate.usd_per_mtok_out ?? "?"} output`]);
+  const modelDetails = details("Models and pricing",
+    (seats.size ? summary([...seats.values()]) : "")
+    + (rates.length ? '<p class="ar-caption">Local rates per million tokens</p>' + summary(rates) : "")
+    + (paid ? notes([estimate.note, pricing.warning, pricing.pricing_note, spending.gate || spending.note]) : ""));
+  const workflow = details("Stages and outputs", items(stages.map((stage) => stage.name))
+    + items(Object.values(manifest.outputs || {})));
+  return summary(primary) + cost + scopeDetails + modelDetails + workflow;
+}
+
 async function prepareRunPreview(body, { draftRevision, previewGeneration } = {}) {
   const preview = await api("/api/runs/manifest", { method: "POST", body: JSON.stringify(body) });
   if (draftRevision != null && !isCurrentRunDraftPreview(draftRevision, previewGeneration)) {
     return discardStaleRunDraftPreview("The draft or page changed while preparing the review. Return to Runs, check the scope, and choose Start run again.");
   }
-  const manifest = preview.manifest || {};
-  const stages = (manifest.stages || []).map((stage) => stage.name).join(" → ") || "No paid stages";
-  const estimate = manifest.cost_estimate || {};
-  const spending = manifest.spending_controls || {};
-  const seats = new Map();
-  const collectSeats = (value) => {
-    if (!value || typeof value !== "object") return;
-    if (Array.isArray(value)) return value.forEach(collectSeats);
-    if (value.id && value.model && value.pipeline) seats.set(value.id, `${value.label}: ${value.model} (${value.max_tokens_setting || (value.max_tokens ? `${value.max_tokens} max tokens` : "runtime default")})`);
-    Object.values(value).forEach(collectSeats);
-  };
-  collectSeats(manifest.stages);
-  const all = (manifest.portfolio_review_context_tickers || []).join(", ") || "none";
-  const paidScope = (manifest.fresh_analysis_tickers || []).join(", ") || "none";
-  const reportSources = Object.entries(manifest.portfolio_report_inputs || {})
-    .map(([ticker, source]) => `${ticker}: ${source.status}${source.analysis_date ? ` (${source.analysis_date})` : ""}`)
-    .join(", ") || "none";
-  const priceInventory = manifest.model_price_inventory || {};
-  const rates = (priceInventory.rates || []).map((rate) =>
-    `${rate.id}: $${rate.usd_per_mtok_in ?? "?"}/$${rate.usd_per_mtok_out ?? "?"} per million input/output tokens`).join("; ") || "No local rate rows";
-  $("#confirmText").style.whiteSpace = "pre-line";
-  $("#confirmText").textContent = [
-    `Mode: ${manifest.mode}. Fresh ticker scope: ${paidScope}.`,
-    `Portfolio review context: ${all}.`,
-    `Existing report inputs: ${reportSources}.`,
-    `Ordered stages: ${stages}.`,
-    `Configured seats: ${[...seats.values()].join("; ") || "No model seats"}.`,
-    `Local rate inventory (${priceInventory.pricing_note || "no pricing note"}): ${rates}.`,
-    `Configured budget-planning placeholder: $${Number(estimate.amount_usd || 0).toFixed(2)} (not model-priced and not a provider price quote). Weekly allowance check: ${spending.weekly_budget_enabled === false ? "disabled" : `$${Number(spending.weekly_budget_usd || 0).toFixed(2)}`}; already spent: $${Number(spending.spent_usd || 0).toFixed(2)}. Check actual provider usage and cost after the call.`,
-    estimate.note || "",
-    manifest.model_price_inventory?.warning || "",
-    `Outputs: ${manifest.outputs?.ticker_reports || ""} ${manifest.outputs?.portfolio_report || ""}`,
-  ].filter(Boolean).join("\n");
+  $("#confirmText").innerHTML = renderRunConfirmation(preview.manifest || {}, { paid: !body.no_llm });
   const pending = { ...body, manifest_sha256: preview.manifest_sha256 };
   state.pendingTheme = null;
   state.pendingRemove = null;
@@ -2388,26 +2517,9 @@ async function prepareThemePreview(mode, includeLlm, sectors, { draftRevision, p
     if (draftRevision != null && !isCurrentRunDraftPreview(draftRevision, previewGeneration)) {
       return discardStaleRunDraftPreview("The draft or page changed while preparing the review. Return to Runs, check the sectors, and choose Start run again.");
     }
-    const manifest = reviewed.manifest || {};
-    const scope = manifest.model_scope || {};
-    const spending = manifest.spending_controls || {};
-    const names = (values) => Array.isArray(values) && values.length ? values.join(", ") : "none";
-    const selectedEtfs = scope.selected_sector_etfs || [];
-    const sectorsInScope = selectedEtfs.map((item) => `${item.ticker} (${item.sector})`).join(", ") || selectedSectors.join(", ");
-    const discovery = scope.dynamic_discovery || {};
-    const scopeDetails = [
-      `Selected sector ETFs: ${sectorsInScope}`,
-      `Current holdings in model context: ${names(scope.holdings)}`,
-      `Saved watchlist candidates: ${names(scope.saved_candidates)}`,
-      `Possible new stock symbols: up to ${discovery.max_stock_tickers_per_sector || 20} per sector, at most ${discovery.maximum_stock_tickers || 0} total. The free screen chooses these symbols before the model call; their names are not known at confirmation and are recorded in the run report.`,
-    ].join("\n");
-    const estimate = mode === "screen"
-      ? "The screen is free and does not edit the watchlist."
-      : includeLlm
-        ? `The scout uses the configured model across ${selectedSectors.length} selected sector(s). Current estimate: ${moneyLevel(manifest.cost_estimate?.amount_usd) || "unavailable"}; this is not a spending cap. Weekly check: ${spending.weekly_budget_enabled === false ? "disabled" : `enabled at ${moneyLevel(spending.weekly_budget_usd) || "the configured limit"}`} (already spent ${moneyLevel(spending.spent_usd) || "$0.00"}). Check actual provider cost after the call.\n\n${manifest.cost_estimate?.note || ""}`
-        : "The scout pack will not call a paid model. The watchlist is not edited.";
-    $("#confirmText").textContent = `${estimate}\n\n${scopeDetails}`;
-    $("#confirmText").style.whiteSpace = "pre-line";
+    $("#confirmText").innerHTML = renderRunConfirmation(reviewed.manifest || {}, {
+      paid: mode === "weekly" && Boolean(includeLlm), scoutMode: mode, selectedSectors,
+    });
     state.pendingRun = null;
     state.pendingRemove = null;
     state.pendingTheme = Object.freeze({ ...body, manifest_sha256: reviewed.manifest_sha256 });
@@ -2472,6 +2584,7 @@ function setConfirmButton(label, variant, icon) {
 
 function openConfirm() {
   const paid = isPendingPaid();
+  $("#confirmModal").classList.toggle("ar-run-confirm", Boolean(state.pendingRun || state.pendingTheme));
   const icon = $("#confirmIcon");
   icon.className = `ar-dialog__icon${state.pendingRemove ? " ar-dialog__icon--danger" : ""}`;
   icon.innerHTML = iconSvg(state.pendingRemove ? "trash-2" : "triangle-alert", "ar-icon");
@@ -2497,13 +2610,13 @@ function openConfirm() {
   } else if (state.pendingTheme) {
     $("#confirmTitle").textContent = paid ? "Start a paid run?" : "Weekly scout";
     $("#confirmCaption").textContent = paid
-      ? "Uses OpenRouter credits. Argus never shows your API keys."
+      ? "Uses OpenRouter credits."
       : "This step does not call a paid model.";
     setConfirmButton("Weekly scout", "primary", "play");
   } else {
     $("#confirmTitle").textContent = paid ? "Start a paid run?" : "Confirm run";
     $("#confirmCaption").textContent = paid
-      ? "Uses OpenRouter credits. Argus never shows your API keys."
+      ? "Uses OpenRouter credits."
       : "This step does not call a paid model.";
     setConfirmButton("Start run", "primary", "play");
   }

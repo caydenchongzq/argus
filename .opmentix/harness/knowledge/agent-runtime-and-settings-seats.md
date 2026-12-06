@@ -156,6 +156,8 @@ flowchart LR
 | NATIVE | The wrapper installs seat-specific clients. It uses model and supported generation settings while the research-only guard suppresses saved native custom system-prompt replacements. |
 | FUND | Resolves the four fund seats and uses their configured roles and models, subject to the neutral-model rule below. The draft and final share one manager seat. |
 
+For native stock research, TradingAgents' `Thinking agents from environment` banner and the report's Run Settings list the graph's quick and deep tier defaults. The Argus wrapper may construct a separate client for each seat from the saved `addons/agent_config.json` assignment. If client construction fails, it logs `keeping the tier client` and uses the graph tier client for that seat. Check `data/fund_manager/run_costs/<ticker>_*.json` call-level `calls[].model` values to see the model names returned with completed responses. A `priced_as` value records cost-table fallback pricing and does not identify the model that answered.
+
 ### Audit of the current Settings seats
 
 Settings → Agents shows the current assignment for each seat. The seat IDs and duties below are independent of which model is selected.
@@ -204,6 +206,8 @@ The sentiment analyst can optionally send public posts to a separate TypeSafe Je
 Update this mapping after changes to the graph profile, seat resolution rules, or Settings grouping.
 
 ## Logs
+
+- 2026-11-28 12:47 UTC — Clarified graph-tier banners and report settings versus configured native seat clients, fallback logs, and per-call completion model evidence.
 
 - 2026-11-22 11:00 UTC — Removed the point-in-time model assignments and kept the stable seat IDs and workflow mapping.
 

@@ -6,16 +6,53 @@ globalThis.argusRenderTradePolicy = function (policy, format) {
   return `Trade policy: ${format.moneyLevel(fields[0])} per order; minimum buy ${format.moneyLevel(fields[1])}; residual guideline ${format.moneyLevel(fields[2])}`;
 };
 
+globalThis.argusFundTradeSortValue = function (trade, key) {
+  const value = {
+    status: trade.status,
+    account: trade.account_label || trade.account || trade.account_id,
+    ticker: trade.ticker,
+    action: trade.action,
+    requested: trade.requested_shares ?? trade.proposed_shares ?? trade.shares,
+    target: trade.target_shares,
+    effective: trade.effective_shares,
+    intent: trade.execution_intent,
+    price: trade.calc_price ?? trade.est_price,
+    fee: trade.estimated_fee_usd ?? trade.fee_usd,
+    cash: trade.cash_delta_usd,
+  }[key];
+  if (["requested", "target", "effective", "price", "fee", "cash"].includes(key)) {
+    if (value == null || value === "") return null;
+    const numeric = typeof value === "number" || (typeof value === "string" && value.trim())
+      ? Number(value)
+      : NaN;
+    return Number.isFinite(numeric) ? numeric : null;
+  }
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+};
+
 globalThis.argusRenderFundTrades = function (trades, format) {
   const esc = format.esc;
   const money = (value) => format.moneyLevel(value) ?? "—";
   const signedMoney = (value) => value < 0 ? `−${money(Math.abs(Number(value)))}` : money(value);
   const rows = Array.isArray(trades) ? trades : [];
-  if (!rows.length) return '<tr><td colspan="15" class="ar-subtle">No trades in this run</td></tr>';
+  if (!rows.length) return `<tr><td colspan="15" class="ar-subtle">${esc(format.emptyMessage || "No trades in this run")}</td></tr>`;
+  const tradeNote = (fields) => {
+    const notes = fields
+      .filter(([, value]) => typeof value === "string" && value.trim())
+      .map(([label, value]) => [label, value.trim()]);
+    if (!notes.length) return "—";
+    const text = notes[0][1].replace(/\s+/g, " ");
+    if (notes.length === 1 && text.length <= 32) return esc(text);
+    const detail = notes.map(([label, value]) => `<p><strong>${label}:</strong> ${esc(value)}</p>`).join("");
+    return `<details class="ar-trade-note"><summary><span>${esc(text)}</span></summary><div class="ar-trade-note__body">${detail}</div></details>`;
+  };
   return rows.map((t) => {
     const requested = t.requested_shares ?? t.proposed_shares ?? t.shares;
     const effective = t.effective_shares;
-    const reason = [t.reason || t.validation_reason, t.availability_caveat].filter(Boolean).join(" · ");
+    const reason = ["Reason", t.reason || t.validation_reason];
+    const condition = ["Condition", t.condition];
+    const lead = t.execution_intent === "deferred" || t.status === "deferred" ? [condition, reason] : [reason, condition];
+    const notes = [...lead, ["Availability", t.availability_caveat], ["Change reason", t.change_reason]];
     const rationale = t.sizing_rationale || t.rationale || "";
     return `<tr>
       <td>${esc(t.status || "—")}</td>
@@ -30,9 +67,9 @@ globalThis.argusRenderFundTrades = function (trades, format) {
       <td class="ar-num">${format.price(t.calc_price ?? t.est_price)}</td>
       <td class="ar-num">${t.estimated_fee_usd == null && t.fee_usd == null ? "—" : money(t.estimated_fee_usd ?? t.fee_usd)}</td>
       <td class="ar-num">${t.cash_delta_usd == null ? "—" : signedMoney(Number(t.cash_delta_usd))}</td>
-      <td class="ar-wrap ar-subtle">${esc([reason, t.condition, t.change_reason].filter(Boolean).join(" · "))}</td>
+      <td class="ar-trade-note-cell ar-subtle">${tradeNote(notes)}</td>
       <td>${format.ratingMarkup(t.agent_rating)}</td>
-      <td class="ar-wrap ar-subtle">${esc(rationale.slice(0, 160))}${rationale.length > 160 ? "…" : ""}</td>
+      <td class="ar-trade-note-cell ar-subtle">${tradeNote([["Rationale", rationale]])}</td>
     </tr>`;
   }).join("");
 };

@@ -716,8 +716,8 @@ def main() -> int:
             assert "not a model-priced estimate" in rev_manifest["cost_estimate"]["note"]
             assert rev_manifest["model_price_inventory"]["verified_current"] is False
             app_js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
-            assert "Configured budget-planning placeholder:" in app_js
-            assert "not model-priced and not a provider price quote" in app_js
+            assert "Planning amount" in app_js and "Uses budget assumptions." in app_js
+            assert "estimate.note" in app_js
             assert rev_manifest["portfolio_report_inputs"]["BBB"]["status"] == "reused"
             assert rev_manifest["portfolio_report_inputs"]["BBB"]["analysis_date"] == "2026-11-03"
             changed = {**rev_request, "no_macro": True, "manifest_sha256": rev_preview["manifest_sha256"], "confirm": True}
@@ -959,12 +959,12 @@ def main() -> int:
             assert "STK0" in scout_scope["saved_candidates"] and "TECHF" in scout_scope["saved_candidates"], scout_scope
             assert scout_scope["dynamic_discovery"]["max_stock_tickers_per_sector"] == 20
             app_js = (HERE / "static" / "app.js").read_text(encoding="utf-8")
-            assert "Selected sector ETFs:" in app_js and "Current holdings in model context:" in app_js
-            assert "Weekly check:" in app_js and 'spending.weekly_budget_enabled === false ? "disabled"' in app_js
-            assert "Possible new stock symbols:" in app_js and "not known at confirmation" in app_js
+            assert "scope.selected_sector_etfs" in app_js and "Current holdings" in app_js
+            assert "Weekly spending check" in app_js and 'spending.weekly_budget_enabled === false ? "Disabled"' in app_js
+            assert "Possible new tickers" in app_js and "scope.dynamic_discovery?.note" in app_js
             html = (HERE / "static" / "index.html").read_text(encoding="utf-8")
             assert "configured scout model" in html and "Include the Sol call" not in html
-            assert "Configured budget-planning placeholder:" in app_js
+            assert "Estimated cost" in app_js and "Actual provider charges may differ." in app_js
             assert '"Sol call is paid"' not in app_js
             assert "Weekly scout included the configured model call" in app_js
             server_py = (HERE / "server.py").read_text(encoding="utf-8")
