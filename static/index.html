@@ -10,7 +10,7 @@
   <link rel="apple-touch-icon" href="/static/argus-brand/assets/logo/apple-touch-icon-180.png" />
   <link rel="stylesheet" href="/static/argus-brand/tokens.css" />
   <link rel="stylesheet" href="/static/argus-brand/components.css" />
-  <link rel="stylesheet" href="/static/styles.css?v=report-tabs-1" />
+  <link rel="stylesheet" href="/static/styles.css?v=stock-profile-4" />
   <script src="/static/theme.js"></script>
   <!-- marked 15.0.12, DOMPurify 3.2.4, Chart.js 4.4.7. Pinned local copies, not the CDN. -->
   <script src="/static/vendor/purify.min.js"></script>
@@ -26,6 +26,7 @@
       </div>
       <nav class="ar-tabs" id="nav" aria-label="Sections">
         <a class="ar-tab" data-tab="portfolio" href="/portfolio" aria-current="page">Portfolio</a>
+        <a class="ar-tab" id="nav-stocks" data-tab="stocks" href="/stocks">Stock Profile</a>
         <a class="ar-tab" data-tab="watchlist" href="/watchlist">Watchlist</a>
         <a class="ar-tab" data-tab="reports" href="/reports">Reports</a>
         <a class="ar-tab" data-tab="fund" href="/fund">Fund Manager</a>
@@ -93,6 +94,51 @@
               <div class="ar-chart" id="weightsChartPlot"><canvas id="weightsChart"></canvas></div>
             </div>
           </section>
+        </div>
+      </section>
+
+      <section id="tab-stocks" class="ar-page hidden" role="tabpanel" aria-labelledby="nav-stocks">
+        <div class="ar-page-head">
+          <div>
+            <h1 class="ar-h1">Stock Profile</h1>
+            <p class="ar-muted">Choose a watchlist ticker or enter one to review dated company data and checks.</p>
+          </div>
+        </div>
+        <div class="ar-report-layout ar-stock-profile__layout">
+          <aside class="ar-card ar-report-history ar-stock-profile__watchlist" aria-labelledby="stockProfileWatchlistTitle">
+            <div class="ar-card__header"><h2 class="ar-card__title" id="stockProfileWatchlistTitle">Watchlist</h2></div>
+            <div class="ar-card__body ar-stack">
+              <p class="ar-subtle" id="stockProfileWatchlistStatus" role="status" aria-live="polite">Loading watchlist…</p>
+              <div class="ar-list" id="stockProfileWatchlist" role="list" aria-label="Watchlist tickers"></div>
+            </div>
+          </aside>
+          <div class="ar-stock-profile__main">
+            <form class="ar-stock-profile__form" id="stockProfileForm">
+              <div class="ar-field">
+                <label class="ar-label" for="stockProfileTicker">Ticker</label>
+                <input class="ar-input" id="stockProfileTicker" name="ticker" autocomplete="off" maxlength="10" spellcheck="false" aria-describedby="stockProfileHelp" />
+              </div>
+              <button class="ar-btn" id="stockProfileOpen" type="submit">Open profile</button>
+              <button class="ar-btn ar-btn--primary" id="stockProfileRefresh" type="button" disabled>Refresh data</button>
+            </form>
+            <p class="ar-subtle" id="stockProfileHelp">Open a saved profile or refresh it via OpenBB.</p>
+            <p class="ar-stock-profile__status" id="stockProfileStatus" role="status" aria-live="polite">Enter a ticker to open its profile.</p>
+            <div id="stockProfileContent" class="hidden">
+              <header class="ar-stock-profile__identity" id="stockProfileIdentity"></header>
+              <div class="ar-report-tabs ar-stock-profile__tabs" id="stockProfileTabs" role="tablist" aria-label="Stock profile sections">
+                <button class="ar-report-tab" type="button" role="tab" id="stockProfileTab-overview" aria-controls="stockProfilePanel-overview" aria-selected="true" tabindex="0" data-profile-tab="overview">Overview</button>
+                <button class="ar-report-tab" type="button" role="tab" id="stockProfileTab-financials" aria-controls="stockProfilePanel-financials" aria-selected="false" tabindex="-1" data-profile-tab="financials">Financials</button>
+                <button class="ar-report-tab" type="button" role="tab" id="stockProfileTab-growth" aria-controls="stockProfilePanel-growth" aria-selected="false" tabindex="-1" data-profile-tab="growth">Growth</button>
+                <button class="ar-report-tab" type="button" role="tab" id="stockProfileTab-dividend" aria-controls="stockProfilePanel-dividend" aria-selected="false" tabindex="-1" data-profile-tab="dividend">Dividend</button>
+                <button class="ar-report-tab" type="button" role="tab" id="stockProfileTab-sources" aria-controls="stockProfilePanel-sources" aria-selected="false" tabindex="-1" data-profile-tab="sources">Sources</button>
+              </div>
+              <section id="stockProfilePanel-overview" class="ar-report-panel ar-stock-profile__panel" role="tabpanel" aria-labelledby="stockProfileTab-overview" tabindex="0" data-profile-panel="overview"></section>
+              <section id="stockProfilePanel-financials" class="ar-report-panel ar-stock-profile__panel hidden" role="tabpanel" aria-labelledby="stockProfileTab-financials" tabindex="0" data-profile-panel="financials" hidden></section>
+              <section id="stockProfilePanel-growth" class="ar-report-panel ar-stock-profile__panel hidden" role="tabpanel" aria-labelledby="stockProfileTab-growth" tabindex="0" data-profile-panel="growth" hidden></section>
+              <section id="stockProfilePanel-dividend" class="ar-report-panel ar-stock-profile__panel hidden" role="tabpanel" aria-labelledby="stockProfileTab-dividend" tabindex="0" data-profile-panel="dividend" hidden></section>
+              <section id="stockProfilePanel-sources" class="ar-report-panel ar-stock-profile__panel hidden" role="tabpanel" aria-labelledby="stockProfileTab-sources" tabindex="0" data-profile-panel="sources" hidden></section>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -605,6 +651,6 @@
   <script src="/static/portfolio-holdings-render.js"></script>
   <script src="/static/fund-trade-render.js?v=fund-context-1"></script>
   <script src="/static/run-draft.js?v=runs-draft-1"></script>
-  <script src="/static/app.js?v=report-tabs-1"></script>
+  <script src="/static/app.js?v=stock-profile-5"></script>
 </body>
 </html>

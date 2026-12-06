@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -18,6 +19,184 @@ from pathlib import Path
 from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+
+
+def check_stock_profile_api(server):
+    from fastapi.testclient import TestClient
+
+    with tempfile.TemporaryDirectory(prefix="argus_stock_profile_check_") as fixture_root:
+        data = Path(fixture_root) / "data"
+        data.mkdir()
+        book = data / "my_book.json"
+        watchlist = data / "watchlist.json"
+        targets = data / "targets.json"
+        book.write_text('{"positions":[{"ticker":"KEEP"}]}', encoding="utf-8")
+        watchlist.write_text('[{"ticker":"KEEP","type":"stock"}]', encoding="utf-8")
+        targets.write_text('{"weekly_budget_usd":25}', encoding="utf-8")
+        reports = data / "logs" / "reports"
+        reports.mkdir(parents=True)
+        report_sentinel = reports / "KEEP" / "complete_report.md"
+        report_sentinel.parent.mkdir()
+        report_sentinel.write_text("fixture report", encoding="utf-8")
+        with patch.multiple(server, DATA=data, BOOK=book, WATCHLIST=watchlist, TARGETS=targets,
+                            REPORTS_DIR=reports, STOCK_PROFILES_DIR=data / "stock_profiles"):
+            c = TestClient(server.app, base_url="http://127.0.0.1")
+            # Stock Profile cache reads never start the free-data worker. Refresh
+            # replaces only its per-ticker snapshot and retains the previous copy
+            # when the worker fails or times out.
+            profile = {
+                "schema_version": 1, "ticker": "ACME", "refreshed_at": "2026-11-29T00:00:00+00:00",
+                "status": "partial", "company": {"name": "Acme", "exchange": "NASDAQ", "currency": "USD",
+                    "quote_type": "EQUITY", "eligible": True, "scope_message": "",
+                    "sec_identity": {"domestic": True, "security_title": "Common Stock", "ticker_count": 1,
+                                     "jurisdiction": "US"}},
+                "quote": {"price": None, "currency": "USD", "as_of": None},
+                "metrics": {"market_cap": None, "revenue_cagr_3y": None},
+                "annual_facts": {key: [] for key in ("revenue", "net_income", "gross_profit", "operating_cash_flow",
+                    "investing_cash_flow", "capital_expenditure", "free_cash_flow")},
+                "scores": {"growth": {"supported": 0, "refuted": 0, "unresolved": 19, "assessed": 0,
+                                       "denominator": 19, "criteria": [{"id": f"G{i}", "status": "unresolved",
+                                           "value": None, "unit": None, "periods": [], "source": "SEC EDGAR",
+                                           "source_url": None, "reason": "Insufficient evidence"} for i in range(19)]},
+                           "dividend": {"supported": 0, "refuted": 0, "unresolved": 12, "assessed": 0,
+                                        "denominator": 12, "criteria": [{"id": f"D{i}", "status": "unresolved",
+                                            "value": None, "unit": None, "periods": [], "source": "SEC EDGAR",
+                                            "source_url": None, "reason": "Insufficient evidence"} for i in range(12)]}},
+                "sources": [],
+            }
+            protected_files = (server.BOOK, server.WATCHLIST, server.TARGETS)
+            protected_before = {path: path.read_bytes() if path.is_file() else None
+                                for path in protected_files}
+            reports_before = {
+                path.relative_to(server.REPORTS_DIR): path.read_bytes()
+                for path in server.REPORTS_DIR.rglob("*") if path.is_file()
+            } if server.REPORTS_DIR.exists() else {}
+            server.STOCK_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+            profile_path = server._stock_profile_path("ACME")
+            profile_path.write_text(json.dumps(profile), encoding="utf-8")
+            with patch.object(server.subprocess, "run", side_effect=AssertionError("cache read invoked worker")):
+                assert c.get("/api/stock-profile/ACME").json() == profile
+                assert c.get("/api/stock-profile/ACME").json() == profile
+            assert c.get("/api/stock-profile/BAD_").status_code == 400
+            assert c.get("/api/stock-profile/-ACME").status_code == 400
+            assert c.get("/api/stock-profile/MISSING").status_code == 404
+            session_headers = {"X-Argus-Confirm": c.get("/api/session").json()["token"]}
+            assert c.post("/api/stock-profile/ACME/refresh").status_code == 401
+
+            refreshed = {**profile, "refreshed_at": "2026-11-29T00:01:00+00:00"}
+            invocations = []
+
+            def successful_profile_worker(command, **kwargs):
+                invocations.append((command, kwargs))
+                Path(command[-1]).write_text(json.dumps(refreshed), encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.dict(os.environ, {"OPENAI_API_KEY": "offline-fixture", "ALPHA_VANTAGE_API_KEY": "offline-fixture",
+                                        "OPENBB_API_URL": "http://127.0.0.1:16900",
+                                        "TRADINGAGENTS_PYTHON": "fixture-python"}):
+                with patch.object(server.subprocess, "run", side_effect=successful_profile_worker):
+                    result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+            assert result.status_code == 200 and result.json()["profile"] == refreshed
+            assert result.json()["refresh"]["ok"] is True
+            command, options = invocations[0]
+            assert command[0] == "fixture-python", "TRADINGAGENTS_PYTHON must select the worker interpreter"
+            assert command[1:4] == ["-m", "tradingagents.stock_profile", "ACME"]
+            assert command[4] == "--output" and Path(command[5]).parent == server.STOCK_PROFILES_DIR
+            assert options["cwd"] == server.TA_ROOT and options["timeout"] == server._STOCK_PROFILE_TIMEOUT_SECONDS
+            assert options["capture_output"] and options["check"] is False
+            assert "OPENAI_API_KEY" not in options["env"] and "ALPHA_VANTAGE_API_KEY" not in options["env"]
+            assert "TRADINGAGENTS_PYTHON" not in options["env"]
+            assert options["env"]["OPENBB_API_URL"] == "http://127.0.0.1:16900"
+            assert options["env"]["TRADINGAGENTS_ROOT"] == str(server.TA_ROOT)
+            assert options["env"]["TRADINGAGENTS_CACHE_DIR"] == str(server.DATA / "stock_profile_cache")
+            assert c.get("/api/stock-profile/ACME").json() == refreshed
+
+            malformed_outputs = (
+                json.dumps(refreshed).replace('"status": "partial"', '"status": []'),
+                json.dumps(refreshed).replace('"price": null', '"price": 1e999', 1),
+            )
+            for invalid_output in malformed_outputs:
+                def malformed_success_worker(command, **kwargs):
+                    Path(command[-1]).write_text(invalid_output, encoding="utf-8")
+                    return subprocess.CompletedProcess(command, 0, "", "")
+
+                with patch.object(server.subprocess, "run", side_effect=malformed_success_worker):
+                    result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+                assert result.status_code == 200 and result.json()["profile"] == refreshed
+                assert result.json()["refresh"]["ok"] is False
+                assert c.get("/api/stock-profile/ACME").json() == refreshed
+
+            def failed_profile_worker(command, **kwargs):
+                Path(command[-1]).write_text('{"incomplete":', encoding="utf-8")
+                return subprocess.CompletedProcess(command, 1, "", "SEC rate limit")
+
+            with patch.object(server.subprocess, "run", side_effect=failed_profile_worker):
+                result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+                missing = c.post("/api/stock-profile/UNKNOWN/refresh", headers=session_headers)
+            assert result.status_code == 200
+            assert result.json() == {"profile": refreshed, "refresh": {
+                "ok": False, "error": "Public data source is rate limited. Try again later."}}
+            assert missing.status_code == 502
+            assert c.get("/api/stock-profile/ACME").json() == refreshed
+
+            unavailable = subprocess.CompletedProcess(command, 3, "", "OpenBB transport error")
+            with patch.object(server.subprocess, "run", return_value=unavailable):
+                result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+                missing = c.post("/api/stock-profile/UNKNOWN/refresh", headers=session_headers)
+            assert result.status_code == 200 and result.json()["profile"] == refreshed
+            assert result.json()["refresh"] == {"ok": False, "error": "OpenBB is unavailable. Try again later."}
+            assert missing.status_code == 502 and missing.json()["detail"] == result.json()["refresh"]["error"]
+
+            def timed_out_profile_worker(command, **kwargs):
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+            with patch.object(server.subprocess, "run", side_effect=timed_out_profile_worker):
+                result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+            assert result.status_code == 200 and result.json()["profile"] == refreshed
+            assert result.json()["refresh"] == {"ok": False, "error": "Stock Profile refresh timed out"}
+
+            active_workers = 0
+            max_active_workers = 0
+            concurrent_guard = threading.Lock()
+
+            def concurrent_profile_worker(command, **kwargs):
+                nonlocal active_workers, max_active_workers
+                with concurrent_guard:
+                    active_workers += 1
+                    max_active_workers = max(max_active_workers, active_workers)
+                time.sleep(0.03)
+                Path(command[-1]).write_text(json.dumps(refreshed), encoding="utf-8")
+                with concurrent_guard:
+                    active_workers -= 1
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(server.subprocess, "run", side_effect=concurrent_profile_worker):
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    responses = list(pool.map(lambda _: c.post(
+                        "/api/stock-profile/ACME/refresh", headers=session_headers), range(2)))
+            assert all(response.status_code == 200 for response in responses)
+            assert max_active_workers == 1, "same-ticker refreshes must be coordinated"
+
+            etf = {**profile, "ticker": "FUND", "company": {**profile["company"], "name": "Sample ETF",
+                "quote_type": "ETF", "eligible": False, "scope_message": "ETF instruments are outside company scoring scope",
+                "sec_identity": {"domestic": True, "security_title": "ETF", "ticker_count": 1,
+                                 "jurisdiction": "US"}}}
+
+            def etf_profile_worker(command, **kwargs):
+                Path(command[-1]).write_text(json.dumps(etf), encoding="utf-8")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch.object(server.subprocess, "run", side_effect=etf_profile_worker):
+                result = c.post("/api/stock-profile/FUND/refresh", headers=session_headers)
+            assert result.status_code == 200 and result.json()["profile"]["company"]["eligible"] is False
+            assert c.get("/api/stock-profile/FUND").json()["scores"]["growth"]["supported"] == 0
+            assert {path: path.read_bytes() if path.is_file() else None for path in protected_files} == protected_before
+            reports_after = {
+                path.relative_to(server.REPORTS_DIR): path.read_bytes()
+                for path in server.REPORTS_DIR.rglob("*") if path.is_file()
+            } if server.REPORTS_DIR.exists() else {}
+            assert reports_after == reports_before
+            assert not list(server.STOCK_PROFILES_DIR.glob(".*.tmp.json"))
 
 
 def main() -> int:
@@ -115,12 +294,15 @@ def main() -> int:
 
         c = TestClient(server.app, base_url="http://127.0.0.1")
         for route in ("/", "/portfolio", "/watchlist", "/reports", "/fund", "/themes", "/runs",
-                      "/settings", "/settings/models", "/settings/watchlist", "/agents"):
+                      "/settings", "/settings/models", "/settings/watchlist", "/stocks", "/agents"):
             response = c.get(route)
             assert response.status_code == 200, (route, response.status_code)
             assert "id=\"nav\"" in response.text, route
         for route in ("/unknown-page", "/api/unknown", "/static/unknown.js"):
             assert c.get(route).status_code == 404, route
+
+        check_stock_profile_api(server)
+
         assert server._has_legacy_account()
         assert server._bound_legacy_choice({"replace_legacy": False}, False) is False
         for preview_choice, changed in ((False, True), (None, True), (True, False)):
@@ -396,25 +578,32 @@ def main() -> int:
         assert by_ticker["AAA"]["origins"] == ["held", "candidate"]
         assert by_ticker["BRK-B"]["instrument_type"] == "Stock"
         assert by_ticker["CCC"]["origins"] == ["candidate"]
+        fixture_zone = timezone(timedelta(hours=-5))
+        previous_earnings = (datetime.now(fixture_zone) - timedelta(days=7)).replace(
+            hour=16, minute=30, second=0, microsecond=0)
+        next_earnings = previous_earnings + timedelta(days=19)
+        previous_earnings_utc = previous_earnings.astimezone(timezone.utc)
         earnings_stats = {"positions": [], "watchlist": [
-            {"ticker": "CCC", "earnings": {"last": "2026-11-12", "last_datetime": "2026-11-12T16:30:00-05:00",
-                                               "date": "2026-12-01", "next_datetime": "2026-12-01T16:30:00-05:00",
+            {"ticker": "CCC", "earnings": {"last": previous_earnings.date().isoformat(),
+                                               "last_datetime": previous_earnings.isoformat(),
+                                               "date": next_earnings.date().isoformat(),
+                                               "next_datetime": next_earnings.isoformat(),
                                                "reported_eps": 1.4, "estimated_eps": 1.5, "surprise_percent": 12.0}},
         ]}
         with patch.object(server, "_latest_stats", return_value=earnings_stats), \
              patch.object(server, "_list_reports", return_value=[
-                 {"ticker": "CCC", "generated_at": "2026-11-12T20:00:00Z"},
+                 {"ticker": "CCC", "generated_at": (previous_earnings_utc - timedelta(minutes=90)).isoformat()},
              ]):
             enriched = {row["ticker"]: row for row in server.get_watchlist()["items"]}["CCC"]
-        assert enriched["earnings_last_datetime"] == "2026-11-12T21:30:00Z", enriched
-        assert enriched["earnings_next_datetime"] == "2026-12-01T21:30:00Z", enriched
+        assert enriched["earnings_last_datetime"] == previous_earnings_utc.isoformat().replace("+00:00", "Z"), enriched
+        assert enriched["earnings_next_datetime"] == next_earnings.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"), enriched
         assert enriched["earnings_data"]["reported_eps"] == 1.4
         assert enriched["earnings_data"]["last"]["reported_eps"] == 1.4
         assert enriched["earnings_data"]["next"]["estimated_eps"] == 1.5
         assert enriched["earnings_stale"] is True and enriched["earnings_status"] == "stale", enriched
         with patch.object(server, "_latest_stats", return_value=earnings_stats), \
              patch.object(server, "_list_reports", return_value=[
-                 {"ticker": "CCC", "generated_at": "2026-11-12T22:00:00Z"},
+                 {"ticker": "CCC", "generated_at": (previous_earnings_utc + timedelta(minutes=30)).isoformat()},
              ]):
             refreshed = {row["ticker"]: row for row in server.get_watchlist()["items"]}["CCC"]
         assert refreshed["earnings_stale"] is False and refreshed["earnings_status"] == "updated", refreshed

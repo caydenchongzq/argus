@@ -50,6 +50,7 @@ import agent_config  # noqa: E402
 from run_inputs import fingerprint as _fingerprint_run_inputs, research_profile_paths  # noqa: E402
 REPORTS_DIR = DATA / "logs" / "reports"
 FUND_DIR = DATA / "fund_manager"
+STOCK_PROFILES_DIR = DATA / "stock_profiles"
 RUNNER = ROOT / "run_analysis.py"
 RUNS_DIR = Path(os.environ.get("DASHBOARD_RUNS_DIR", str(ROOT / "runs"))).resolve()
 RUNS_DIR.mkdir(parents=True, exist_ok=True)
@@ -62,6 +63,10 @@ LEGACY_AGENT_MODELS = (
     "google/gemini-4-argon", "openai/gpt-6.1-terra", "openai/gpt-6-astra",
 )
 _MODEL_REFRESH_LOCK = threading.Lock()
+_STOCK_PROFILE_LOCKS: dict[str, threading.Lock] = {}
+_STOCK_PROFILE_LOCKS_GUARD = threading.Lock()
+_STOCK_PROFILE_TIMEOUT_SECONDS = 120
+_STOCK_PROFILE_OPENBB_UNAVAILABLE_EXIT = 3
 
 app = FastAPI(title="Argus", docs_url=None, redoc_url=None)
 
@@ -215,6 +220,179 @@ def _safe_ticker(t: str) -> str:
     if not re.fullmatch(r"[A-Z0-9.\-]{1,12}", t):
         raise HTTPException(400, f"Invalid ticker: {t!r}")
     return t
+
+
+def _stock_profile_ticker(value: str) -> str:
+    ticker = _safe_ticker(value)
+    if ticker.startswith("-"):
+        raise HTTPException(400, "Invalid ticker")
+    return ticker
+
+
+def _stock_profile_path(ticker: str) -> Path:
+    return STOCK_PROFILES_DIR / f"{ticker}.json"
+
+
+def _reject_stock_profile_constant(value: str):
+    raise ValueError(f"Invalid JSON numeric constant: {value}")
+
+
+def _stock_profile_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("Non-finite JSON number")
+    return number
+
+
+def _stock_profile_json_object(pairs: list[tuple[str, Any]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON object key")
+        result[key] = value
+    return result
+
+
+def _validate_stock_profile(profile: Any, ticker: str) -> dict:
+    required = {"schema_version", "ticker", "refreshed_at", "status", "company", "quote",
+                "metrics", "annual_facts", "scores", "sources"}
+    if not isinstance(profile, dict) or not required.issubset(profile):
+        raise ValueError("Stock Profile snapshot is incomplete")
+    if profile["schema_version"] != 1 or profile["ticker"] != ticker:
+        raise ValueError("Stock Profile snapshot has an invalid schema or ticker")
+    if not isinstance(profile["status"], str) or profile["status"] not in {"partial", "complete"}:
+        raise ValueError("Stock Profile snapshot has an invalid status")
+    try:
+        timestamp = datetime.fromisoformat(profile["refreshed_at"].replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("Stock Profile snapshot has an invalid refresh time") from exc
+    if timestamp.tzinfo is None:
+        raise ValueError("Stock Profile refresh time must include a timezone")
+    company = profile["company"]
+    company_keys = {"name", "exchange", "currency", "quote_type", "eligible", "scope_message", "sec_identity"}
+    if (not isinstance(company, dict) or not company_keys.issubset(company)
+            or not isinstance(company.get("name"), str)
+            or not isinstance(company.get("eligible"), bool)
+            or not isinstance(company.get("scope_message"), str)):
+        raise ValueError("Stock Profile snapshot lacks verified company identity")
+    sec_identity = company.get("sec_identity")
+    if not isinstance(sec_identity, dict) or not {"domestic", "security_title", "ticker_count", "jurisdiction"}.issubset(sec_identity):
+        raise ValueError("Stock Profile snapshot lacks SEC identity evidence")
+    if not all(isinstance(profile[key], dict) for key in ("quote", "metrics", "annual_facts", "scores")):
+        raise ValueError("Stock Profile snapshot has invalid data sections")
+    if not {"price", "currency", "as_of"}.issubset(profile["quote"]):
+        raise ValueError("Stock Profile snapshot lacks quote fields")
+    if not {"market_cap", "revenue_cagr_3y"}.issubset(profile["metrics"]):
+        raise ValueError("Stock Profile snapshot lacks metric fields")
+    if not isinstance(profile["sources"], list):
+        raise ValueError("Stock Profile snapshot has invalid sources")
+    annual_keys = {"revenue", "net_income", "gross_profit", "operating_cash_flow",
+                   "investing_cash_flow", "capital_expenditure", "free_cash_flow"}
+    if not annual_keys.issubset(profile["annual_facts"]):
+        raise ValueError("Stock Profile snapshot lacks annual facts sections")
+    if any(not isinstance(profile["annual_facts"][key], list) for key in annual_keys):
+        raise ValueError("Stock Profile annual facts must be lists")
+    scores = profile["scores"]
+    for name, denominator in (("growth", 19), ("dividend", 12)):
+        score = scores.get(name)
+        if not isinstance(score, dict) or score.get("denominator") != denominator:
+            raise ValueError("Stock Profile snapshot lacks complete checklist coverage")
+        if not isinstance(score.get("criteria"), list) or len(score["criteria"]) != denominator:
+            raise ValueError("Stock Profile snapshot lacks complete checklist criteria")
+        criterion_keys = {"id", "status", "value", "unit", "periods", "source", "source_url", "reason"}
+        if any(not isinstance(row, dict) or not criterion_keys.issubset(row) for row in score["criteria"]):
+            raise ValueError("Stock Profile snapshot has incomplete checklist evidence")
+        if any(type(score.get(field)) is not int for field in ("supported", "refuted", "unresolved", "assessed")):
+            raise ValueError("Stock Profile snapshot has invalid checklist counts")
+        if score["supported"] + score["refuted"] + score["unresolved"] != denominator:
+            raise ValueError("Stock Profile checklist counts do not match its denominator")
+        if score["assessed"] != score["supported"] + score["refuted"]:
+            raise ValueError("Stock Profile assessed count does not match its criteria")
+        if not company["eligible"] and (score["supported"] or score["refuted"] or score["unresolved"] != denominator):
+            raise ValueError("An ineligible instrument cannot receive a company score")
+    return profile
+
+
+def _stock_profile_lock(ticker: str) -> threading.Lock:
+    with _STOCK_PROFILE_LOCKS_GUARD:
+        return _STOCK_PROFILE_LOCKS.setdefault(ticker, threading.Lock())
+
+
+def _read_stock_profile(ticker: str) -> dict | None:
+    path = _stock_profile_path(ticker)
+    if not path.is_file():
+        return None
+    try:
+        profile = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_stock_profile_constant,
+                             parse_float=_stock_profile_json_float,
+                             object_pairs_hook=_stock_profile_json_object)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(500, "Saved Stock Profile snapshot is unreadable") from exc
+    try:
+        return _validate_stock_profile(profile, ticker)
+    except ValueError as exc:
+        raise HTTPException(500, "Saved Stock Profile snapshot is invalid")
+
+
+def _stock_profile_python() -> Path:
+    override = os.environ.get("TRADINGAGENTS_PYTHON", "").strip()
+    if override:
+        return Path(override)
+    candidates = (
+        TA_ROOT / ".venv" / "Scripts" / "python.exe",
+        TA_ROOT / ".venv" / "bin" / "python",
+    )
+    return next((candidate for candidate in candidates if candidate.is_file()), Path(sys.executable))
+
+
+def _stock_profile_environment() -> dict[str, str]:
+    allowed = {
+        "PATH", "HOME", "USERPROFILE", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "TMPDIR",
+        "LANG", "LC_ALL", "TZ", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "all_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "OPENBB_API_URL",
+    }
+    environment = {key: value for key, value in os.environ.items() if key in allowed}
+    environment["TRADINGAGENTS_ROOT"] = str(TA_ROOT)
+    environment["TRADINGAGENTS_CACHE_DIR"] = str(DATA / "stock_profile_cache")
+    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+    return environment
+
+
+def _refresh_stock_profile(ticker: str) -> dict:
+    STOCK_PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    output = STOCK_PROFILES_DIR / f".{ticker}.{uuid.uuid4().hex}.tmp.json"
+    command = [str(_stock_profile_python()), "-m", "tradingagents.stock_profile", ticker,
+               "--output", str(output)]
+    try:
+        result = subprocess.run(command, cwd=TA_ROOT, capture_output=True, text=True,
+                                timeout=_STOCK_PROFILE_TIMEOUT_SECONDS, check=False,
+                                env=_stock_profile_environment())
+        if result.returncode:
+            if result.returncode == _STOCK_PROFILE_OPENBB_UNAVAILABLE_EXIT:
+                raise RuntimeError("OpenBB is unavailable. Try again later.")
+            detail = (result.stderr or "").lower()
+            if "429" in detail or "rate limit" in detail or "too many requests" in detail:
+                raise RuntimeError("Public data source is rate limited. Try again later.")
+            if "timed out" in detail or "timeout" in detail:
+                raise RuntimeError("Public data source timed out. Try again later.")
+            raise RuntimeError("Public data refresh failed. The saved snapshot remains available.")
+        try:
+            profile = json.loads(output.read_text(encoding="utf-8"), parse_constant=_reject_stock_profile_constant,
+                                 parse_float=_stock_profile_json_float,
+                                 object_pairs_hook=_stock_profile_json_object)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError("Stock Profile worker returned no valid snapshot") from exc
+        try:
+            _validate_stock_profile(profile, ticker)
+        except ValueError as exc:
+            raise RuntimeError("Stock Profile worker returned an incomplete snapshot") from exc
+        os.replace(output, _stock_profile_path(ticker))
+        return profile
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("Stock Profile refresh timed out") from exc
+    finally:
+        output.unlink(missing_ok=True)
 
 
 def _first_file(folder: Path, names: list[str]) -> Optional[Path]:
@@ -2006,6 +2184,32 @@ def moomoo_apply(body: TigerApplyRequest, request: Request):
 # Reports
 # ---------------------------------------------------------------------------
 
+@app.get("/api/stock-profile/{ticker}")
+def stock_profile(ticker: str):
+    canonical = _stock_profile_ticker(ticker)
+    profile = _read_stock_profile(canonical)
+    if profile is None:
+        raise HTTPException(404, "No saved Stock Profile snapshot")
+    return profile
+
+
+@app.post("/api/stock-profile/{ticker}/refresh")
+def stock_profile_refresh(ticker: str, request: Request):
+    _require_confirm_token(request)
+    canonical = _stock_profile_ticker(ticker)
+    with _stock_profile_lock(canonical):
+        try:
+            profile = _refresh_stock_profile(canonical)
+        except (RuntimeError, OSError) as exc:
+            saved = _read_stock_profile(canonical)
+            detail = str(exc).strip() or "Stock Profile refresh failed"
+            if saved is None:
+                raise HTTPException(502, detail) from exc
+            return {"profile": saved, "refresh": {"ok": False, "error": detail}}
+        return {"profile": profile, "refresh": {
+            "ok": True, "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}}
+
+
 @app.get("/api/reports")
 def reports(ticker: Optional[str] = None):
     items = _list_reports()
@@ -2831,6 +3035,7 @@ def runs_start(body: RunRequest, request: Request):
 @app.get("/")
 @app.get("/portfolio")
 @app.get("/watchlist")
+@app.get("/stocks")
 @app.get("/reports")
 @app.get("/fund")
 @app.get("/themes")

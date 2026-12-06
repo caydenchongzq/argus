@@ -5,12 +5,21 @@ const SPRITE = "/static/argus-brand/assets/icons/argus-icons.svg";
 const MINUS = "\u2212";
 const RunDraft = globalThis.ArgusRunDraft;
 let runDraftPreviewGeneration = 0;
-const PAGE_PATHS = Object.freeze({ portfolio: "/portfolio", watchlist: "/watchlist", reports: "/reports", fund: "/fund", themes: "/themes", runs: "/runs", settings: "/settings" });
+const PAGE_PATHS = Object.freeze({ portfolio: "/portfolio", stocks: "/stocks", watchlist: "/watchlist", reports: "/reports", fund: "/fund", themes: "/themes", runs: "/runs", settings: "/settings" });
 let pageNavigationGeneration = 0;
 let sessionReady = Promise.resolve();
 
 const state = {
   tab: "portfolio",
+  stockProfile: null,
+  stockProfileTicker: "",
+  stockProfileTab: "overview",
+  stockProfileLoading: false,
+  stockProfileWatchlist: [],
+  stockProfileWatchlistLoading: false,
+  stockProfileWatchlistLoaded: false,
+  stockProfileWatchlistError: "",
+  stockProfileWatchlistGeneration: 0,
   portfolio: null,
   portfolioAccountId: "all",
   watchlist: [],
@@ -228,10 +237,412 @@ async function api(path, opts = {}) {
   try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
   if (!res.ok) {
     const msg = data?.detail || res.statusText;
-    throw new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    const error = new Error(typeof msg === "string" ? msg : JSON.stringify(msg));
+    error.status = res.status;
+    throw error;
   }
   return data;
 }
+
+function profileDate(value) {
+  if (!value) return "—";
+  return String(value).slice(0, 10);
+}
+
+function isStockProfileTicker(value) {
+  return /^[A-Z][A-Z0-9.-]{0,9}$/.test(String(value || "").trim().toUpperCase());
+}
+
+function profileNumber(value) {
+  const number = Number(value);
+  const formatted = value == null || value === "" ? "—"
+    : Number.isFinite(number) ? number.toLocaleString(undefined, { maximumFractionDigits: 4 }) : String(value);
+  return esc(formatted);
+}
+
+function profileSourceLink(source, label = "Source") {
+  const url = typeof source === "string" ? source : source?.url;
+  if (!url || !/^https:\/\//i.test(url)) return esc(label);
+  return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+}
+
+function profileInputEvidence(input, fallbackName = "Filing") {
+  const name = input?.name || fallbackName;
+  const span = [input?.period_start, input?.period_end].filter(Boolean).map(profileDate).join(" to ");
+  const source = input?.source_url ? ` · ${profileSourceLink(input.source_url, "Source")}` : "";
+  return `<span class="ar-stock-profile__input-evidence"><strong>${esc(name)}</strong>
+    ${span ? esc(span) : "Period unavailable"}${input?.filed ? ` · filed ${esc(profileDate(input.filed))}` : ""}${input?.accession ? ` · ${esc(input.accession)}` : ""}${source}</span>`;
+}
+
+function profilePeriodEvidence(period) {
+  if (Array.isArray(period?.inputs) && period.inputs.length) {
+    return period.inputs.map((input) => profileInputEvidence(input)).join("<br>");
+  }
+  return profileInputEvidence(period);
+}
+
+function profileFactEvidence(fact) {
+  if (Array.isArray(fact?.inputs) && fact.inputs.length) {
+    return fact.inputs.map((input) => profileInputEvidence(input)).join("");
+  }
+  return `<span>${esc(profileDate(fact?.period_end))} · filed ${esc(profileDate(fact?.filed))}${fact?.source_url ? ` · ${profileSourceLink(fact.source_url, "Filing")}` : ""}</span>`;
+}
+
+function profileMetric(name, value, fallbackDate) {
+  if (value == null) return { name, value: "—", date: "—" };
+  const metric = typeof value === "object" ? value : { value };
+  const unit = metric.currency || metric.unit || "";
+  const date = metric.as_of ? `As of ${profileDate(metric.as_of)}`
+    : metric.period_end ? `Period end ${profileDate(metric.period_end)}`
+      : `Retrieved ${profileDate(fallbackDate)}`;
+  return {
+    name,
+    value: `${profileNumber(metric.value)}${unit ? ` ${esc(unit)}` : ""}`,
+    date,
+    source: metric.source_url ? profileSourceLink(metric.source_url, "SEC filing") : "",
+  };
+}
+
+function profileScoreMarkup(score, label, summaryTab = "") {
+  const supported = Number(score?.supported || 0);
+  const refuted = Number(score?.refuted || 0);
+  const unresolved = Number(score?.unresolved || 0);
+  const denominator = Number(score?.denominator || 0);
+  const assessed = supported + refuted;
+  const value = assessed === 0 || !Number.isFinite(Number(score?.score)) ? "Insufficient evidence" : `${Number(score.score).toFixed(1)}/10`;
+  const coverage = `${assessed}/${denominator} assessed`;
+  const target = score?.target == null || score.target === "" ? NaN : Number(score.target);
+  const result = Number.isFinite(target)
+    ? supported >= target ? "Target met" : supported + unresolved >= target ? "Target unconfirmed" : "Target not met"
+    : unresolved > 0 ? "Target unconfirmed" : score?.target_met === true ? "Target met" : score?.target_met === false ? "Target not met" : "Target not assessed";
+  return `<section class="ar-card ar-stock-profile__score-card">
+    <div class="ar-card__header"><h2 class="ar-card__title">${esc(label)}</h2></div>
+    <div class="ar-card__body">
+      <p class="ar-stock-profile__score">${value}${assessed < denominator && assessed > 0 ? " confirmed so far" : ""}</p>
+      <p>${supported}/${denominator} supported · ${refuted} refuted · ${unresolved} unresolved</p>
+      <p class="ar-stock-profile__coverage">${coverage}${Number.isFinite(target) ? ` · target ${target}/${denominator}` : ""} · ${esc(result)}</p>
+      ${summaryTab ? `<button class="ar-stock-profile__jump" type="button" data-profile-jump="${esc(summaryTab)}">View checks</button>` : ""}
+    </div>
+  </section>`;
+}
+
+function profileCriteriaMarkup(score) {
+  const criteria = Array.isArray(score?.criteria) ? score.criteria : [];
+  if (!criteria.length) return `<p class="ar-stock-profile__empty">No scored checks are available for this instrument.</p>`;
+  return `<div class="ar-table-wrap ar-stock-profile__narrow-table-wrap"><table class="ar-table ar-stock-profile__table ar-stock-profile__criteria-table">
+    <thead><tr><th>Criterion</th><th>Rule</th><th>Status</th><th class="ar-num">Actual</th><th>Evidence dates</th><th>Source</th></tr></thead>
+    <tbody>${criteria.map((item) => {
+      const status = ["supported", "refuted", "unresolved"].includes(item.status) ? item.status : "unresolved";
+      const value = item.value == null ? "—" : `${profileNumber(item.value)}${item.unit ? ` ${esc(item.unit)}` : ""}`;
+      const periods = Array.isArray(item.periods) ? item.periods.map((period) => {
+        if (!period || typeof period !== "object") return esc(profileDate(period));
+        return profilePeriodEvidence(period);
+      }).join("<br>") : "";
+      const details = item.reason ? `<small>${esc(item.reason)}</small>` : "";
+      const sourceName = typeof item.source === "object" ? (item.source?.name || "Filing") : (item.source || "Source");
+      const evidenceSource = item.source_url || item.periods?.find((period) => period?.source_url)?.source_url || item.source;
+      const evidence = evidenceSource ? profileSourceLink(evidenceSource, sourceName) : "—";
+      const dates = [item.as_of && `As of ${esc(profileDate(item.as_of))}`, periods].filter(Boolean).join("<br>");
+      return `<tr><th scope="row">${esc(item.name || item.id || "Check")}<small>${esc(item.id || "")}</small>${details}</th>
+        <td>${esc(item.rule || item.reason || "Rule unavailable")}</td>
+        <td><span class="ar-stock-profile__status-label" data-status="${status}">${esc(status[0].toUpperCase() + status.slice(1))}</span></td>
+        <td class="ar-stock-profile__value">${value}</td><td>${dates || "—"}</td><td>${evidence}</td></tr>`;
+    }).join("")}</tbody>
+  </table></div>`;
+}
+
+function renderStockProfile() {
+  const profile = state.stockProfile;
+  const content = $("#stockProfileContent");
+  const refresh = $("#stockProfileRefresh");
+  $("#stockProfileOpen").setAttribute("aria-disabled", String(state.stockProfileLoading));
+  $("#stockProfileTicker").disabled = state.stockProfileLoading;
+  const draftMatchesProfile = $("#stockProfileTicker").value.trim().toUpperCase() === state.stockProfileTicker;
+  refresh.disabled = !state.stockProfileTicker || !draftMatchesProfile;
+  refresh.setAttribute("aria-disabled", String(!state.stockProfileTicker || !draftMatchesProfile || state.stockProfileLoading));
+  updateStockProfileWatchlistSelection();
+  content.classList.toggle("hidden", !profile);
+  if (!profile) return;
+
+  const company = profile.company || {};
+  const quote = profile.quote || {};
+  const dailyClose = quote.price_basis === "daily_close";
+  const refreshed = profileDate(profile.refreshed_at);
+  const quoteDate = quote.as_of ? `${dailyClose ? "Close date" : "Quote date"} ${profileDate(quote.as_of)}`
+    : `Quote retrieved ${quote.retrieved_at || profile.refreshed_at || "timestamp unavailable"}`;
+  $("#stockProfileIdentity").innerHTML = `<div><h2>${esc(company.name || profile.ticker)} <span class="ar-ticker">${esc(profile.ticker)}</span></h2>
+    <p>${esc(company.exchange || "Exchange unavailable")} · ${esc(company.currency || quote.currency || "Currency unavailable")}${company.quote_type ? ` · ${esc(company.quote_type)}` : ""}</p></div>
+    <p class="ar-subtle">${esc(quoteDate)} · Last successful refresh ${esc(refreshed)}</p>`;
+
+  const metrics = profile.metrics || {};
+  const annualFacts = profile.annual_facts || {};
+  const latestAnnualFact = (name) => {
+    const facts = Array.isArray(annualFacts[name]) ? annualFacts[name] : [];
+    return [...facts].sort((left, right) => String(right.period_end || "").localeCompare(String(left.period_end || "")))[0] || null;
+  };
+  const latestGrossMargin = () => {
+    const grossProfits = Array.isArray(annualFacts.gross_profit)
+      ? [...annualFacts.gross_profit].sort((left, right) => String(right.period_end || "").localeCompare(String(left.period_end || ""))) : [];
+    const revenues = Array.isArray(annualFacts.revenue) ? annualFacts.revenue : [];
+    const gross = grossProfits.find((fact) => revenues.some((revenue) => fact.period_start
+      && fact.period_end && fact.period_start === revenue.period_start
+      && fact.period_end === revenue.period_end && fact.unit === revenue.unit && Number(revenue.value) !== 0));
+    if (!gross) return null;
+    const revenue = revenues.find((fact) => fact.period_start === gross.period_start
+      && fact.period_end === gross.period_end && fact.unit === gross.unit);
+    return { value: 100 * Number(gross.value) / Number(revenue.value), unit: "%",
+      period_end: gross.period_end, source_url: gross.source_url };
+  };
+  const overviewMetrics = [
+    profileMetric(dailyClose ? "Last close" : "Price", quote.price == null ? null : { value: quote.price, currency: quote.currency, as_of: quote.as_of }, profile.refreshed_at),
+    ...(metrics.market_cap?.issuer_verified === true ? [profileMetric("Market capitalization", metrics.market_cap, profile.refreshed_at)] : []),
+    profileMetric("Revenue", metrics.revenue ?? latestAnnualFact("revenue"), profile.refreshed_at),
+    profileMetric("Net income", metrics.net_income ?? latestAnnualFact("net_income"), profile.refreshed_at),
+    profileMetric("Gross margin", metrics.gross_margin ?? latestGrossMargin(), profile.refreshed_at),
+    profileMetric("Free cash flow", metrics.free_cash_flow ?? latestAnnualFact("free_cash_flow"), profile.refreshed_at),
+  ];
+  const eligible = company.eligible !== false;
+  const growth = profile.scores?.growth;
+  const dividend = profile.scores?.dividend;
+  $("#stockProfilePanel-overview").innerHTML = `${!eligible ? `<p class="ar-warning">${esc(company.scope_message || "This instrument is outside the company scoring scope.")}</p>` : ""}
+    <div class="ar-grid ar-grid--stock-profile"><section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Key metrics</h2></div>
+      <div class="ar-table-wrap ar-stock-profile__narrow-table-wrap"><table class="ar-table ar-stock-profile__metrics-table"><thead><tr><th>Metric</th><th class="ar-num">Value</th><th>Date</th></tr></thead><tbody>
+      ${overviewMetrics.map((metric) => `<tr><th scope="row">${esc(metric.name)}</th><td class="ar-stock-profile__value">${metric.value}</td><td>${esc(metric.date || "—")}${metric.source ? ` · ${metric.source}` : ""}</td></tr>`).join("")}
+      </tbody></table></div></section><div class="ar-stock-profile__summary">
+      ${eligible ? profileScoreMarkup(growth, "Growth", "growth") : ""}${eligible ? profileScoreMarkup(dividend, "Dividend", "dividend") : ""}
+    </div></div>`;
+  renderProfileFinancials(profile);
+  const scopeNotice = `<p class="ar-warning">${esc(company.scope_message || "This instrument is outside the company scoring scope.")}</p>`;
+  $("#stockProfilePanel-growth").innerHTML = eligible ? `${profileScoreMarkup(growth, "Growth score")}<section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Growth checks</h2></div>${profileCriteriaMarkup(growth)}</section>` : scopeNotice;
+  $("#stockProfilePanel-dividend").innerHTML = eligible ? `${profileScoreMarkup(dividend, "Dividend score")}<section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Dividend checks</h2></div>${profileCriteriaMarkup(dividend)}</section>` : scopeNotice;
+  const sources = Array.isArray(profile.sources) ? profile.sources : [];
+  $("#stockProfilePanel-sources").innerHTML = sources.length ? `<section class="ar-card"><div class="ar-card__header"><h2 class="ar-card__title">Data sources</h2></div><div class="ar-card__body"><ul class="ar-stock-profile__source-list">${sources.map((source) => {
+    const name = source.name || "Public source";
+    const provider = source.provider ? ` · OpenBB (${esc(source.provider)})` : "";
+    const periods = Array.isArray(source.periods) ? source.periods.map((period) => {
+      if (!period || typeof period !== "object") return profileDate(period);
+      return [period.period_start, period.period_end].filter(Boolean).map(profileDate).join(" to ");
+    }).map(esc).join(", ") : "";
+    const dates = source.period_start || source.period_end
+      ? `${profileDate(source.period_start)} to ${profileDate(source.period_end)}` : periods;
+    const dateLabel = source.as_of ? `As of ${profileDate(source.as_of)}` : `Retrieved ${refreshed}`;
+    return `<li>${profileSourceLink(source, name)}${provider}<p>${esc(dateLabel)}${dates ? ` · periods ${dates}` : ""}</p>${source.note ? `<p>${esc(source.note)}</p>` : ""}</li>`;
+  }).join("")}</ul></div></section>` : `<p class="ar-stock-profile__empty">No source links were returned.</p>`;
+  setStockProfileTab(state.stockProfileTab);
+}
+
+function updateStockProfileWatchlistSelection() {
+  for (const button of $$("#stockProfileWatchlist [data-profile-watch-ticker]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.profileWatchTicker === state.stockProfileTicker));
+  }
+}
+
+function renderStockProfileWatchlist() {
+  const status = $("#stockProfileWatchlistStatus");
+  const list = $("#stockProfileWatchlist");
+  if (state.stockProfileWatchlistLoading) status.textContent = "Loading watchlist…";
+  else if (!state.stockProfileWatchlistLoaded) status.textContent = state.stockProfileWatchlistError || "Watchlist could not be loaded.";
+  else if (!state.stockProfileWatchlist.length) status.textContent = "No holdings or candidates to monitor.";
+  else status.textContent = `${state.stockProfileWatchlist.length} watchlist ${state.stockProfileWatchlist.length === 1 ? "item" : "items"}. Select a supported ticker to open its saved profile.`;
+
+  list.innerHTML = state.stockProfileWatchlist.map((item) => {
+    const ticker = String(item?.ticker || "").trim().toUpperCase();
+    const type = String(item?.instrument_type || "Unknown");
+    const detail = [type, item?.origin || "candidate"].join(" · ");
+    if (!isStockProfileTicker(ticker)) {
+      return `<div class="ar-list__item ar-stock-profile__watchlist-item" role="listitem"><div><strong>${esc(item?.ticker || "Unknown symbol")}</strong><div class="ar-list__meta">${esc(detail)} · Symbol is not accepted by Stock Profile</div></div></div>`;
+    }
+    return `<div role="listitem"><button class="ar-list__item ar-stock-profile__watchlist-item" type="button" aria-pressed="${ticker === state.stockProfileTicker}" data-profile-watch-ticker="${esc(ticker)}">
+      <span><strong class="ar-ticker">${esc(ticker)}</strong><span class="ar-list__meta">${esc(detail)}${type.toUpperCase() === "ETF" ? " · Scoring scope may be limited" : ""}</span></span>
+    </button></div>`;
+  }).join("");
+  updateStockProfileWatchlistSelection();
+}
+
+async function loadStockProfileWatchlist(generation) {
+  if (state.stockProfileWatchlistGeneration === generation) return;
+  state.stockProfileWatchlistGeneration = generation;
+  state.stockProfileWatchlistLoading = true;
+  state.stockProfileWatchlist = [];
+  renderStockProfileWatchlist();
+  try {
+    const data = await api("/api/watchlist");
+    if (generation !== pageNavigationGeneration || state.tab !== "stocks") return;
+    state.stockProfileWatchlist = Array.isArray(data?.items) ? data.items : [];
+    state.stockProfileWatchlistLoaded = true;
+    state.stockProfileWatchlistError = "";
+  } catch (error) {
+    if (generation !== pageNavigationGeneration || state.tab !== "stocks") return;
+    state.stockProfileWatchlist = [];
+    state.stockProfileWatchlistLoaded = false;
+    state.stockProfileWatchlistError = `Watchlist unavailable: ${error.message}. You can still enter a ticker.`;
+  } finally {
+    if (generation === pageNavigationGeneration && state.tab === "stocks") {
+      state.stockProfileWatchlistLoading = false;
+      renderStockProfileWatchlist();
+    }
+  }
+}
+
+$("#stockProfileWatchlist").addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-profile-watch-ticker]");
+  if (!button || state.stockProfileLoading) return;
+  const ticker = button.dataset.profileWatchTicker;
+  for (const row of $$("#stockProfileWatchlist [data-profile-watch-ticker]")) {
+    row.setAttribute("aria-pressed", String(row === button));
+  }
+  await openStockProfile(ticker);
+});
+
+function renderProfileFinancials(profile) {
+  const facts = profile.annual_facts || {};
+  const labels = {
+    revenue: "Revenue", net_income: "Net income", gross_profit: "Gross profit", gross_margin: "Gross margin",
+    operating_cash_flow: "Operating cash flow", capital_expenditure: "Capital expenditure",
+    free_cash_flow: "Free cash flow", investing_cash_flow: "Investing cash flow",
+  };
+  const byPeriodEnd = new Map();
+  for (const [key, label] of Object.entries(labels)) {
+    if (key === "gross_margin") continue;
+    const values = Array.isArray(facts[key]) ? facts[key] : [];
+    for (const fact of values) {
+      const periodEnd = String(fact.period_end || "");
+      if (!periodEnd) continue;
+      if (!byPeriodEnd.has(periodEnd)) byPeriodEnd.set(periodEnd, {});
+      byPeriodEnd.get(periodEnd)[key] = fact;
+    }
+  }
+  const periods = [...byPeriodEnd.keys()].sort((a, b) => b.localeCompare(a));
+  const cell = (fact) => fact ? `<span class="ar-stock-profile__value">${profileNumber(fact.value)}${fact.unit ? ` ${esc(fact.unit)}` : ""}</span>
+    <small>${profileFactEvidence(fact)}</small>` : "—";
+  const markup = periods.length ? `<div class="ar-table-wrap"><table class="ar-table ar-stock-profile__table ar-stock-profile__financials-table">
+    <thead><tr><th scope="col">Metric</th>${periods.map((periodEnd) => `<th scope="col" class="ar-num">${esc(profileDate(periodEnd))}</th>`).join("")}</tr></thead>
+    <tbody>${Object.entries(labels).filter(([key]) => key !== "gross_profit").map(([key, label]) => `<tr><th scope="row">${label}</th>${periods.map((periodEnd) => {
+      const items = byPeriodEnd.get(periodEnd) || {};
+      if (key !== "gross_margin") return `<td>${cell(items[key])}</td>`;
+      const gross = items.gross_profit;
+      const revenue = items.revenue;
+      const comparable = gross && revenue && gross.period_start && gross.period_end
+        && gross.period_start === revenue.period_start && gross.period_end === revenue.period_end
+        && gross.unit === revenue.unit && Number(revenue.value) !== 0;
+      return `<td>${comparable ? `<span class="ar-stock-profile__value">${profileNumber(100 * Number(gross.value) / Number(revenue.value))}%</span><small>${profileInputEvidence({ ...gross, name: "Gross profit" })}${profileInputEvidence({ ...revenue, name: "Revenue" })}</small>` : "—"}</td>`;
+    }).join("")}</tr>`).join("")}</tbody>
+  </table></div>` : `<p class="ar-stock-profile__empty">No annual financial statements are available.</p>`;
+  $("#stockProfilePanel-financials").innerHTML = `<section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Annual financials</h2><p class="ar-subtle">Values retain source units and filing dates.</p></div>${markup}</section>`;
+}
+
+function setStockProfileTab(name, focus = false) {
+  const valid = ["overview", "financials", "growth", "dividend", "sources"];
+  if (!valid.includes(name)) return;
+  state.stockProfileTab = name;
+  for (const button of $$("#stockProfileTabs [role=tab]")) {
+    const selected = button.dataset.profileTab === name;
+    button.setAttribute("aria-selected", String(selected));
+    button.tabIndex = selected ? 0 : -1;
+    if (selected && focus) button.focus();
+  }
+  for (const panel of $$("[data-profile-panel]")) {
+    const selected = panel.dataset.profilePanel === name;
+    panel.classList.toggle("hidden", !selected);
+    panel.hidden = !selected;
+  }
+}
+
+$("#stockProfileTabs").addEventListener("click", (event) => {
+  const tab = event.target.closest("[role=tab]");
+  if (tab) setStockProfileTab(tab.dataset.profileTab);
+});
+
+$("#stockProfileContent").addEventListener("click", (event) => {
+  const jump = event.target.closest("[data-profile-jump]");
+  if (!jump) return;
+  setStockProfileTab(jump.dataset.profileJump);
+  $("#stockProfileTabs [aria-selected='true']")?.focus();
+});
+
+$("#stockProfileTabs").addEventListener("keydown", (event) => {
+  const tabs = $$("#stockProfileTabs [role=tab]");
+  const index = tabs.indexOf(event.target);
+  if (index < 0 || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+    : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+  setStockProfileTab(tabs[next].dataset.profileTab, true);
+});
+
+async function openStockProfile(ticker) {
+  if (state.stockProfileLoading) return;
+  const normalized = String(ticker || "").trim().toUpperCase();
+  if (!isStockProfileTicker(normalized)) {
+    state.stockProfileLoading = false;
+    state.stockProfileTicker = "";
+    state.stockProfile = null;
+    renderStockProfile();
+    $("#stockProfileStatus").textContent = "Enter a valid ticker symbol.";
+    $("#stockProfileTicker").focus();
+    return;
+  }
+  if (state.stockProfileTicker !== normalized) state.stockProfileTab = "overview";
+  state.stockProfileTicker = normalized;
+  state.stockProfileLoading = true;
+  state.stockProfile = null;
+  $("#stockProfileTicker").value = normalized;
+  $("#stockProfileStatus").textContent = `Loading saved profile for ${normalized}…`;
+  renderStockProfile();
+  try {
+    const profile = await api(`/api/stock-profile/${encodeURIComponent(normalized)}`);
+    state.stockProfile = profile;
+    $("#stockProfileStatus").textContent = `Showing saved data for ${normalized}${profile.status === "partial" ? " with incomplete source coverage" : ""}.`;
+  } catch (error) {
+    if (error.status === 404) {
+      $("#stockProfileStatus").textContent = `No saved profile for ${normalized}. Refresh data to create one.`;
+    } else {
+      $("#stockProfileStatus").textContent = `Could not open ${normalized}: ${error.message}`;
+    }
+  } finally {
+    state.stockProfileLoading = false;
+    renderStockProfile();
+  }
+}
+
+$("#stockProfileTicker").addEventListener("input", () => {
+  const matches = $("#stockProfileTicker").value.trim().toUpperCase() === state.stockProfileTicker;
+  $("#stockProfileRefresh").disabled = !state.stockProfileTicker || !matches;
+  $("#stockProfileRefresh").setAttribute("aria-disabled", String(!state.stockProfileTicker || !matches || state.stockProfileLoading));
+});
+
+$("#stockProfileForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  await openStockProfile($("#stockProfileTicker").value);
+});
+
+$("#stockProfileRefresh").addEventListener("click", async () => {
+  if (!state.stockProfileTicker || state.stockProfileLoading
+      || $("#stockProfileTicker").value.trim().toUpperCase() !== state.stockProfileTicker) return;
+  state.stockProfileLoading = true;
+  const selectedTicker = state.stockProfileTicker;
+  $("#stockProfileStatus").textContent = `Refreshing ${selectedTicker} via OpenBB…`;
+  renderStockProfile();
+  const failureMessage = (message) => {
+    const detail = message || "Unknown provider error";
+    const saved = state.stockProfile
+      ? ` Showing the last saved profile from ${profileDate(state.stockProfile.refreshed_at)}.` : "";
+    return `Refresh failed: ${detail}${/[.!?]$/.test(detail) ? "" : "."}${saved}`;
+  };
+  try {
+    const result = await api(`/api/stock-profile/${encodeURIComponent(selectedTicker)}/refresh`, { method: "POST" });
+    state.stockProfile = result.profile;
+    const refreshed = result.refresh || {};
+    $("#stockProfileStatus").textContent = refreshed.ok === false
+      ? failureMessage(refreshed.error)
+      : `Profile refreshed for ${selectedTicker}${state.stockProfile?.status === "partial" ? " with incomplete source coverage" : ""}.`;
+  } catch (error) {
+    $("#stockProfileStatus").textContent = failureMessage(error.message);
+  } finally {
+    state.stockProfileLoading = false;
+    renderStockProfile();
+  }
+});
 
 async function loadSettings() {
   const settings = await api("/api/settings");
@@ -609,6 +1020,7 @@ async function setTab(name, { history = true } = {}) {
     await sessionReady;
     if (generation !== pageNavigationGeneration || state.tab !== name) return;
     if (name === "portfolio") await loadPortfolio();
+    if (name === "stocks") await loadStockProfileWatchlist(generation);
     if (name === "watchlist") await loadWatchlist();
     if (name === "reports") await loadReports();
     if (name === "fund") await loadFund();
