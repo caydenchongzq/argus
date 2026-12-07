@@ -767,10 +767,17 @@ th[aria-sort="descending"] .ar-fm-sort > span::after { content: "↓"; color: va
 .ar-stock-profile__status-label[data-status="supported"] { color: var(--argus-gain); }
 .ar-stock-profile__status-label[data-status="refuted"] { color: var(--argus-loss); }
 .ar-stock-profile__status-label[data-status="unresolved"] { color: var(--argus-text-2); }
+.ar-stock-profile__status-label[data-status="pass"] { color: var(--argus-gain); }
+.ar-stock-profile__status-label[data-status="fail"] { color: var(--argus-loss); }
+.ar-stock-profile__status-label[data-status="not_counted"] { color: var(--argus-text-2); }
+.ar-stock-profile__score[data-verdict="Good"] { color: var(--argus-gain); }
+.ar-stock-profile__score[data-verdict="Below target"] { color: var(--argus-loss); }
+.ar-stock-profile__score[data-verdict="Insufficient data"] { color: var(--argus-text-2); }
 .ar-stock-profile__source-list { display: grid; gap: var(--argus-space-2); padding-left: 1.25rem; }
 .ar-stock-profile__source-list li { overflow-wrap: anywhere; }
 .ar-stock-profile__source-list p { margin: var(--argus-space-1) 0 0; color: var(--argus-text-2); }
 .ar-stock-profile__coverage { color: var(--argus-text-2); }
+.ar-stock-profile__not-scored { margin: 0 0 var(--argus-space-2); }
 .ar-stock-profile__jump { min-height: 44px; padding: var(--argus-space-1) var(--argus-space-2); border: 0; border-radius: var(--argus-radius-sm); background: transparent; color: var(--argus-brand-text); font: inherit; text-decoration: underline; cursor: pointer; }
 .ar-stock-profile__jump:focus-visible { outline: 3px solid var(--argus-brand); outline-offset: 2px; }
 .ar-stock-profile__empty { padding: var(--argus-space-4); border: 1px dashed var(--argus-border); color: var(--argus-text-2); }

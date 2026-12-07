@@ -255,6 +255,10 @@ function isStockProfileTicker(value) {
   return /^[A-Z][A-Z0-9.-]{0,9}$/.test(String(value || "").trim().toUpperCase());
 }
 
+function normalizeStockProfileTicker(value) {
+  return String(value || "").trim().toUpperCase().replace(/\./g, "-");
+}
+
 function profileNumber(value) {
   const number = Number(value);
   const formatted = value == null || value === "" ? "—"
@@ -268,10 +272,21 @@ function profileSourceLink(source, label = "Source") {
   return `<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
 }
 
+function profileSourceName(source) {
+  const value = typeof source === "string" ? source : source?.provider || source?.name || "";
+  const normalized = String(value).toLowerCase();
+  if (normalized.includes("yfinance") || normalized.includes("yahoo")) return "Yahoo Finance";
+  if (normalized.includes("sec") || normalized.includes("edgar")) return "EDGAR filings";
+  return "Public data source";
+}
+
 function profileInputEvidence(input, fallbackName = "Filing") {
   const name = input?.name || fallbackName;
-  const span = [input?.period_start, input?.period_end].filter(Boolean).map(profileDate).join(" to ");
-  const source = input?.source_url ? ` · ${profileSourceLink(input.source_url, "Source")}` : "";
+  const span = input?.fiscal_year ? `FY${esc(input.fiscal_year)}`
+    : [input?.period_start, input?.period_end].filter(Boolean).map(profileDate).join(" to ");
+  const sourceName = input?.source ? profileSourceName(input.source) : input?.source_url ? "EDGAR filings" : "";
+  const source = input?.source_url ? ` · ${profileSourceLink(input.source_url, sourceName)}`
+    : input?.source ? ` · ${esc(sourceName)}` : "";
   return `<span class="ar-stock-profile__input-evidence"><strong>${esc(name)}</strong>
     ${span ? esc(span) : "Period unavailable"}${input?.filed ? ` · filed ${esc(profileDate(input.filed))}` : ""}${input?.accession ? ` · ${esc(input.accession)}` : ""}${source}</span>`;
 }
@@ -287,7 +302,7 @@ function profileFactEvidence(fact) {
   if (Array.isArray(fact?.inputs) && fact.inputs.length) {
     return fact.inputs.map((input) => profileInputEvidence(input)).join("");
   }
-  return `<span>${esc(profileDate(fact?.period_end))} · filed ${esc(profileDate(fact?.filed))}${fact?.source_url ? ` · ${profileSourceLink(fact.source_url, "Filing")}` : ""}</span>`;
+  return profileInputEvidence(fact, fact?.metric || "Annual value");
 }
 
 function profileMetric(name, value, fallbackDate) {
@@ -301,11 +316,33 @@ function profileMetric(name, value, fallbackDate) {
     name,
     value: `${profileNumber(metric.value)}${unit ? ` ${esc(unit)}` : ""}`,
     date,
-    source: metric.source_url ? profileSourceLink(metric.source_url, "SEC filing") : "",
+    source: metric.source_url ? profileSourceLink(metric.source_url, profileSourceName(metric.source))
+      : metric.source ? esc(profileSourceName(metric.source)) : "",
   };
 }
 
 function profileScoreMarkup(score, label, summaryTab = "") {
+  if (score && Object.hasOwn(score, "verdict")) {
+    const passed = Number(score.passed || 0);
+    const evaluable = Number(score.evaluable || 0);
+    const applicable = Number(score.applicable || 0);
+    const ratio = score.ratio == null ? null : Number(score.ratio);
+    const coverage = score.coverage == null ? null : Number(score.coverage);
+    const threshold = Number(score.threshold);
+    const percent = (value) => Number.isFinite(value) ? `${(100 * value).toFixed(1)}%` : "—";
+    const verdict = ["Good", "Below target", "Insufficient data"].includes(score.verdict)
+      ? score.verdict : "Insufficient data";
+    return `<section class="ar-card ar-stock-profile__score-card">
+      <div class="ar-card__header"><h2 class="ar-card__title">${esc(label)}</h2></div>
+      <div class="ar-card__body">
+        <p class="ar-stock-profile__score" data-verdict="${esc(verdict)}">${esc(verdict)}</p>
+        <p>${passed}/${evaluable} checks passed · ${percent(ratio)} of evaluable checks · ${percent(threshold)} pass target</p>
+        <p class="ar-stock-profile__coverage">Coverage ${evaluable}/${applicable}${coverage == null ? "" : ` (${percent(coverage)})`} · 80% minimum</p>
+        <p>${esc(score.label || "Automated screen, not a buy signal")}</p>
+        ${summaryTab ? `<button class="ar-stock-profile__jump" type="button" data-profile-jump="${esc(summaryTab)}">View checks</button>` : ""}
+      </div>
+    </section>`;
+  }
   const supported = Number(score?.supported || 0);
   const refuted = Number(score?.refuted || 0);
   const unresolved = Number(score?.unresolved || 0);
@@ -331,23 +368,33 @@ function profileScoreMarkup(score, label, summaryTab = "") {
 function profileCriteriaMarkup(score) {
   const criteria = Array.isArray(score?.criteria) ? score.criteria : [];
   if (!criteria.length) return `<p class="ar-stock-profile__empty">No scored checks are available for this instrument.</p>`;
-  return `<div class="ar-table-wrap ar-stock-profile__narrow-table-wrap"><table class="ar-table ar-stock-profile__table ar-stock-profile__criteria-table">
+  const notScored = criteria.filter((item) => item.status === "not_counted");
+  const groups = [
+    ["judgement", "Not scored · your judgement"],
+    ["peer", "Not scored · peer comparison"],
+  ].map(([category, title]) => {
+    const items = notScored.filter((item) => item.reason_category === category);
+    return items.length ? `<p class="ar-stock-profile__not-scored"><strong>${esc(title)}:</strong> ${items.map((item) => `${esc(item.id)} ${esc(item.name || "")}`).join(", ")}</p>` : "";
+  }).join("");
+  return `${groups}<div class="ar-table-wrap ar-stock-profile__narrow-table-wrap"><table class="ar-table ar-stock-profile__table ar-stock-profile__criteria-table">
     <thead><tr><th>Criterion</th><th>Rule</th><th>Status</th><th class="ar-num">Actual</th><th>Evidence dates</th><th>Source</th></tr></thead>
     <tbody>${criteria.map((item) => {
-      const status = ["supported", "refuted", "unresolved"].includes(item.status) ? item.status : "unresolved";
+      const periodsArray = Array.isArray(item.periods) ? item.periods : [];
+      const status = ["supported", "refuted", "unresolved", "pass", "fail", "not_counted"].includes(item.status) ? item.status : "unresolved";
+      const statusLabel = status === "not_counted" ? "Not scored" : status[0].toUpperCase() + status.slice(1);
       const value = item.value == null ? "—" : `${profileNumber(item.value)}${item.unit ? ` ${esc(item.unit)}` : ""}`;
-      const periods = Array.isArray(item.periods) ? item.periods.map((period) => {
+      const periods = periodsArray.map((period) => {
         if (!period || typeof period !== "object") return esc(profileDate(period));
         return profilePeriodEvidence(period);
-      }).join("<br>") : "";
+      }).join("<br>");
       const details = item.reason ? `<small>${esc(item.reason)}</small>` : "";
-      const sourceName = typeof item.source === "object" ? (item.source?.name || "Filing") : (item.source || "Source");
-      const evidenceSource = item.source_url || item.periods?.find((period) => period?.source_url)?.source_url || item.source;
+      const sourceName = profileSourceName(item.source);
+      const evidenceSource = item.source_url || periodsArray.find((period) => period?.source_url)?.source_url || item.source;
       const evidence = evidenceSource ? profileSourceLink(evidenceSource, sourceName) : "—";
       const dates = [item.as_of && `As of ${esc(profileDate(item.as_of))}`, periods].filter(Boolean).join("<br>");
       return `<tr><th scope="row">${esc(item.name || item.id || "Check")}<small>${esc(item.id || "")}</small>${details}</th>
-        <td>${esc(item.rule || item.reason || "Rule unavailable")}</td>
-        <td><span class="ar-stock-profile__status-label" data-status="${status}">${esc(status[0].toUpperCase() + status.slice(1))}</span></td>
+        <td>${esc(item.rule || item.reason || "Rule unavailable")}${item.reason_category ? `<small>${esc(item.reason_category.replaceAll("_", " "))}</small>` : ""}</td>
+        <td><span class="ar-stock-profile__status-label" data-status="${status}">${esc(statusLabel)}</span></td>
         <td class="ar-stock-profile__value">${value}</td><td>${dates || "—"}</td><td>${evidence}</td></tr>`;
     }).join("")}</tbody>
   </table></div>`;
@@ -359,7 +406,7 @@ function renderStockProfile() {
   const refresh = $("#stockProfileRefresh");
   $("#stockProfileOpen").setAttribute("aria-disabled", String(state.stockProfileLoading));
   $("#stockProfileTicker").disabled = state.stockProfileLoading;
-  const draftMatchesProfile = $("#stockProfileTicker").value.trim().toUpperCase() === state.stockProfileTicker;
+  const draftMatchesProfile = normalizeStockProfileTicker($("#stockProfileTicker").value) === state.stockProfileTicker;
   refresh.disabled = !state.stockProfileTicker || !draftMatchesProfile;
   refresh.setAttribute("aria-disabled", String(!state.stockProfileTicker || !draftMatchesProfile || state.stockProfileLoading));
   updateStockProfileWatchlistSelection();
@@ -397,7 +444,11 @@ function renderStockProfile() {
   };
   const overviewMetrics = [
     profileMetric(dailyClose ? "Last close" : "Price", quote.price == null ? null : { value: quote.price, currency: quote.currency, as_of: quote.as_of }, profile.refreshed_at),
-    ...(metrics.market_cap?.issuer_verified === true ? [profileMetric("Market capitalization", metrics.market_cap, profile.refreshed_at)] : []),
+    ...((profile.schema_version === 2
+      && (typeof metrics.market_cap === "number" && Number.isFinite(metrics.market_cap)
+        || metrics.market_cap?.value != null))
+      || metrics.market_cap?.issuer_verified === true
+      ? [profileMetric("Market capitalization", metrics.market_cap, profile.refreshed_at)] : []),
     profileMetric("Revenue", metrics.revenue ?? latestAnnualFact("revenue"), profile.refreshed_at),
     profileMetric("Net income", metrics.net_income ?? latestAnnualFact("net_income"), profile.refreshed_at),
     profileMetric("Gross margin", metrics.gross_margin ?? latestGrossMargin(), profile.refreshed_at),
@@ -406,7 +457,11 @@ function renderStockProfile() {
   const eligible = company.eligible !== false;
   const growth = profile.scores?.growth;
   const dividend = profile.scores?.dividend;
-  $("#stockProfilePanel-overview").innerHTML = `${!eligible ? `<p class="ar-warning">${esc(company.scope_message || "This instrument is outside the company scoring scope.")}</p>` : ""}
+  const statusNotice = profile.schema_version === 1
+    ? `<p class="ar-warning">This saved profile uses the earlier format. Refresh it to see the automated screen.</p>${!company.eligible && company.scope_message ? `<p class="ar-warning">${esc(company.scope_message)}</p>` : ""}`
+    : profile.status !== "scored" ? `<p class="ar-warning">${esc(profile.status_reason || company.scope_message || "This instrument cannot be scored with available data.")}</p>` : "";
+  const classNotice = company.multi_class ? `<p class="ar-subtle">This issuer has multiple share classes.</p>` : "";
+  $("#stockProfilePanel-overview").innerHTML = `${statusNotice}${classNotice}
     <div class="ar-grid ar-grid--stock-profile"><section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Key metrics</h2></div>
       <div class="ar-table-wrap ar-stock-profile__narrow-table-wrap"><table class="ar-table ar-stock-profile__metrics-table"><thead><tr><th>Metric</th><th class="ar-num">Value</th><th>Date</th></tr></thead><tbody>
       ${overviewMetrics.map((metric) => `<tr><th scope="row">${esc(metric.name)}</th><td class="ar-stock-profile__value">${metric.value}</td><td>${esc(metric.date || "—")}${metric.source ? ` · ${metric.source}` : ""}</td></tr>`).join("")}
@@ -414,7 +469,7 @@ function renderStockProfile() {
       ${eligible ? profileScoreMarkup(growth, "Growth", "growth") : ""}${eligible ? profileScoreMarkup(dividend, "Dividend", "dividend") : ""}
     </div></div>`;
   renderProfileFinancials(profile);
-  const scopeNotice = `<p class="ar-warning">${esc(company.scope_message || "This instrument is outside the company scoring scope.")}</p>`;
+  const scopeNotice = `<p class="ar-warning">${esc(profile.status_reason || company.scope_message || "This instrument is outside the company scoring scope.")}</p>`;
   $("#stockProfilePanel-growth").innerHTML = eligible ? `${profileScoreMarkup(growth, "Growth score")}<section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Growth checks</h2></div>${profileCriteriaMarkup(growth)}</section>` : scopeNotice;
   $("#stockProfilePanel-dividend").innerHTML = eligible ? `${profileScoreMarkup(dividend, "Dividend score")}<section class="ar-card ar-card--flush"><div class="ar-card__header"><h2 class="ar-card__title">Dividend checks</h2></div>${profileCriteriaMarkup(dividend)}</section>` : scopeNotice;
   const sources = Array.isArray(profile.sources) ? profile.sources : [];
@@ -435,7 +490,7 @@ function renderStockProfile() {
 
 function updateStockProfileWatchlistSelection() {
   for (const button of $$("#stockProfileWatchlist [data-profile-watch-ticker]")) {
-    button.setAttribute("aria-pressed", String(button.dataset.profileWatchTicker === state.stockProfileTicker));
+    button.setAttribute("aria-pressed", String(normalizeStockProfileTicker(button.dataset.profileWatchTicker) === state.stockProfileTicker));
   }
 }
 
@@ -454,7 +509,7 @@ function renderStockProfileWatchlist() {
     if (!isStockProfileTicker(ticker)) {
       return `<div class="ar-list__item ar-stock-profile__watchlist-item" role="listitem"><div><strong>${esc(item?.ticker || "Unknown symbol")}</strong><div class="ar-list__meta">${esc(detail)} · Symbol is not accepted by Stock Profile</div></div></div>`;
     }
-    return `<div role="listitem"><button class="ar-list__item ar-stock-profile__watchlist-item" type="button" aria-pressed="${ticker === state.stockProfileTicker}" data-profile-watch-ticker="${esc(ticker)}">
+    return `<div role="listitem"><button class="ar-list__item ar-stock-profile__watchlist-item" type="button" aria-pressed="${normalizeStockProfileTicker(ticker) === state.stockProfileTicker}" data-profile-watch-ticker="${esc(ticker)}">
       <span><strong class="ar-ticker">${esc(ticker)}</strong><span class="ar-list__meta">${esc(detail)}${type.toUpperCase() === "ETF" ? " · Scoring scope may be limited" : ""}</span></span>
     </button></div>`;
   }).join("");
@@ -574,7 +629,7 @@ $("#stockProfileTabs").addEventListener("keydown", (event) => {
 
 async function openStockProfile(ticker) {
   if (state.stockProfileLoading) return;
-  const normalized = String(ticker || "").trim().toUpperCase();
+  const normalized = normalizeStockProfileTicker(ticker);
   if (!isStockProfileTicker(normalized)) {
     state.stockProfileLoading = false;
     state.stockProfileTicker = "";
@@ -594,7 +649,10 @@ async function openStockProfile(ticker) {
   try {
     const profile = await api(`/api/stock-profile/${encodeURIComponent(normalized)}`);
     state.stockProfile = profile;
-    $("#stockProfileStatus").textContent = `Showing saved data for ${normalized}${profile.status === "partial" ? " with incomplete source coverage" : ""}.`;
+    $("#stockProfileStatus").textContent = profile.schema_version === 1
+      ? `Showing saved data for ${normalized}. Refresh to see the automated screen.`
+      : profile.status === "scored" ? `Showing automated screen for ${normalized}.`
+        : `Showing ${profile.status === "out_of_scope" ? "out-of-scope result" : "insufficient-data result"} for ${normalized}. ${profile.status_reason || ""}`.trim();
   } catch (error) {
     if (error.status === 404) {
       $("#stockProfileStatus").textContent = `No saved profile for ${normalized}. Refresh data to create one.`;
@@ -608,7 +666,7 @@ async function openStockProfile(ticker) {
 }
 
 $("#stockProfileTicker").addEventListener("input", () => {
-  const matches = $("#stockProfileTicker").value.trim().toUpperCase() === state.stockProfileTicker;
+  const matches = normalizeStockProfileTicker($("#stockProfileTicker").value) === state.stockProfileTicker;
   $("#stockProfileRefresh").disabled = !state.stockProfileTicker || !matches;
   $("#stockProfileRefresh").setAttribute("aria-disabled", String(!state.stockProfileTicker || !matches || state.stockProfileLoading));
 });
@@ -620,7 +678,7 @@ $("#stockProfileForm").addEventListener("submit", async (event) => {
 
 $("#stockProfileRefresh").addEventListener("click", async () => {
   if (!state.stockProfileTicker || state.stockProfileLoading
-      || $("#stockProfileTicker").value.trim().toUpperCase() !== state.stockProfileTicker) return;
+      || normalizeStockProfileTicker($("#stockProfileTicker").value) !== state.stockProfileTicker) return;
   state.stockProfileLoading = true;
   const selectedTicker = state.stockProfileTicker;
   $("#stockProfileStatus").textContent = `Refreshing ${selectedTicker} via OpenBB…`;
@@ -637,7 +695,10 @@ $("#stockProfileRefresh").addEventListener("click", async () => {
     const refreshed = result.refresh || {};
     $("#stockProfileStatus").textContent = refreshed.ok === false
       ? failureMessage(refreshed.error)
-      : `Profile refreshed for ${selectedTicker}${state.stockProfile?.status === "partial" ? " with incomplete source coverage" : ""}.`;
+      : state.stockProfile?.schema_version === 1 ? `Saved profile refreshed for ${state.stockProfileTicker}. Refresh again to calculate the automated screen.`
+        : state.stockProfile?.status === "scored" ? `Automated screen refreshed for ${state.stockProfileTicker}.`
+          : state.stockProfile?.status === "out_of_scope" ? `Scope result recorded for ${state.stockProfileTicker}. ${state.stockProfile?.status_reason || ""}`.trim()
+            : `Data check completed for ${state.stockProfileTicker}. ${state.stockProfile?.status_reason || ""}`.trim();
   } catch (error) {
     $("#stockProfileStatus").textContent = failureMessage(error.message);
   } finally {

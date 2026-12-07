@@ -80,6 +80,123 @@ def check_stock_profile_api(server):
             assert c.get("/api/stock-profile/BAD_").status_code == 400
             assert c.get("/api/stock-profile/-ACME").status_code == 400
             assert c.get("/api/stock-profile/MISSING").status_code == 404
+            assert server._stock_profile_ticker("BRK.B") == "BRK-B"
+            assert server._stock_profile_path(server._stock_profile_ticker("BRK.B")).name == "BRK-B.json"
+            assert server._validate_stock_profile(profile, "ACME")["schema_version"] == 1
+
+            def v2_profile(ticker="ACME", eligible=True):
+                definitions = {
+                    "growth": (19, {"G2", "G3", "G6", "G9", "G11", "G12", "G16", "G19"}, 13),
+                    "dividend": (12, {"D2", "D3", "D4", "D5", "D6", "D7", "D8", "D10", "D11", "D12"}, 7),
+                }
+                scores = {}
+                for name, (denominator, automated, target) in definitions.items():
+                    criteria = []
+                    for index in range(1, denominator + 1):
+                        identifier = f"{name[0].upper()}{index}"
+                        category = None if identifier in automated else ("judgement" if identifier in {
+                            "D1", "D9", "G1", "G4", "G13", "G14", "G15", "G17", "G18"
+                        } else "peer")
+                        criteria.append({"id": identifier,
+                            "status": "not_counted" if category or not eligible else "pass",
+                            "reason_category": category or ("missing_data" if not eligible and identifier in automated else None),
+                            "value": None, "unit": None, "periods": [], "source": None,
+                            "source_url": None, "reason": "No SEC data" if not eligible
+                                else "Fixture criterion outcome"})
+                    applicable = len(automated)
+                    evaluable = len(automated) if eligible else 0
+                    passed = evaluable
+                    scores[name] = {"criteria": criteria, "passed": passed, "evaluable": evaluable,
+                        "applicable": applicable, "ratio": passed / evaluable if evaluable else None,
+                        "coverage": evaluable / applicable if applicable else None,
+                        "threshold": target / denominator,
+                        "verdict": "Good" if eligible else "Insufficient data",
+                        "label": "Automated screen, not a buy signal"}
+                return {"schema_version": 2, "ticker": ticker,
+                    "refreshed_at": "2026-11-29T00:00:00+00:00",
+                    "status": "scored" if eligible else "out_of_scope",
+                    "status_reason": "" if eligible else "ETFs are outside scope",
+                    "company": {"name": ticker, "exchange": "NASDAQ", "currency": "USD",
+                        "quote_type": "EQUITY" if eligible else "ETF", "eligible": eligible,
+                        "scope_message": "" if eligible else "ETFs are outside scope",
+                        "multi_class": ticker == "GOOGL", "cik": None},
+                    "quote": {"price": None, "currency": "USD", "as_of": None},
+                    "metrics": {"market_cap": None, "revenue_cagr_3y": None},
+                    "annual_facts": {key: [] for key in ("revenue", "net_income", "gross_profit",
+                        "operating_cash_flow", "investing_cash_flow", "capital_expenditure", "free_cash_flow",
+                        "operating_income", "interest_expense", "diluted_eps", "dividends_per_share",
+                        "diluted_shares")},
+                    "scores": scores, "sources": []}
+
+            scored_v2 = v2_profile()
+            assert server._validate_stock_profile(scored_v2, "ACME") == scored_v2
+            etf_v2 = v2_profile("SPY", eligible=False)
+            assert server._validate_stock_profile(etf_v2, "SPY")["status"] == "out_of_scope"
+
+            def assert_invalid_v2(snapshot, message):
+                try:
+                    server._validate_stock_profile(snapshot, snapshot.get("ticker", "ACME"))
+                except ValueError:
+                    return
+                raise AssertionError(message)
+
+            invalid_v2_cases = []
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["passed"] = 7
+            invalid_v2_cases.append((invalid_v2, "inconsistent v2 score was accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["dividend"]["criteria"][0].update(
+                status="pass", reason_category=None)
+            invalid_v2_cases.append((invalid_v2, "judgement criterion was evaluated"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["criteria"][4]["reason_category"] = "judgement"
+            invalid_v2_cases.append((invalid_v2, "peer criterion accepted judgement category"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["dividend"]["criteria"][0]["reason_category"] = "peer"
+            invalid_v2_cases.append((invalid_v2, "judgement criterion accepted peer category"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["coverage"] = True
+            invalid_v2_cases.append((invalid_v2, "boolean coverage was accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["criteria"][0]["periods"] = {}
+            invalid_v2_cases.append((invalid_v2, "non-list criterion periods were accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["criteria"][0]["reason"] = "  "
+            invalid_v2_cases.append((invalid_v2, "blank criterion reason was accepted"))
+            for field, bad_value in (("schema_version", []), ("schema_version", True), ("status", [])):
+                invalid_v2 = json.loads(json.dumps(scored_v2))
+                invalid_v2[field] = bad_value
+                invalid_v2_cases.append((invalid_v2, f"unhashable {field} was accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["criteria"][0]["id"] = []
+            invalid_v2_cases.append((invalid_v2, "unhashable criterion ID was accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["scores"]["growth"]["criteria"][0]["reason_category"] = []
+            invalid_v2_cases.append((invalid_v2, "unhashable reason category was accepted"))
+            invalid_v2 = json.loads(json.dumps(etf_v2))
+            invalid_v2["status"] = "scored"
+            invalid_v2_cases.append((invalid_v2, "scored status for an ineligible instrument was accepted"))
+            invalid_v2 = json.loads(json.dumps(scored_v2))
+            invalid_v2["status"] = "out_of_scope"
+            invalid_v2_cases.append((invalid_v2, "out-of-scope status for an eligible instrument was accepted"))
+            invalid_v2 = json.loads(json.dumps(etf_v2))
+            invalid_v2["status_reason"] = "  "
+            invalid_v2_cases.append((invalid_v2, "blank ineligible status reason was accepted"))
+            invalid_v2 = json.loads(json.dumps(etf_v2))
+            del invalid_v2["status_reason"]
+            invalid_v2_cases.append((invalid_v2, "missing ineligible status reason was accepted"))
+            for invalid_snapshot, message in invalid_v2_cases:
+                assert_invalid_v2(invalid_snapshot, message)
+
+            fact_v2 = json.loads(json.dumps(scored_v2))
+            fact_v2["annual_facts"]["operating_income"] = [
+                {"value": 10, "source": "sec", "fiscal_year": 2025}]
+            assert server._validate_stock_profile(fact_v2, "ACME")["annual_facts"]["operating_income"]
+            for broken_fact in ({"value": 10, "fiscal_year": 2025},
+                                {"value": 10, "source": "sec", "fiscal_year": True}):
+                invalid_v2 = json.loads(json.dumps(scored_v2))
+                invalid_v2["annual_facts"]["free_cash_flow"] = [broken_fact]
+                assert_invalid_v2(invalid_v2, "invalid sourced annual fact was accepted")
             session_headers = {"X-Argus-Confirm": c.get("/api/session").json()["token"]}
             assert c.post("/api/stock-profile/ACME/refresh").status_code == 401
 
@@ -102,7 +219,7 @@ def check_stock_profile_api(server):
             assert command[0] == "fixture-python", "TRADINGAGENTS_PYTHON must select the worker interpreter"
             assert command[1:4] == ["-m", "tradingagents.stock_profile", "ACME"]
             assert command[4] == "--output" and Path(command[5]).parent == server.STOCK_PROFILES_DIR
-            assert options["cwd"] == server.TA_ROOT and options["timeout"] == server._STOCK_PROFILE_TIMEOUT_SECONDS
+            assert options["cwd"] == server.TA_ROOT and options["timeout"] == 180
             assert options["capture_output"] and options["check"] is False
             assert "OPENAI_API_KEY" not in options["env"] and "ALPHA_VANTAGE_API_KEY" not in options["env"]
             assert "TRADINGAGENTS_PYTHON" not in options["env"]
@@ -146,6 +263,13 @@ def check_stock_profile_api(server):
             assert result.status_code == 200 and result.json()["profile"] == refreshed
             assert result.json()["refresh"] == {"ok": False, "error": "OpenBB is unavailable. Try again later."}
             assert missing.status_code == 502 and missing.json()["detail"] == result.json()["refresh"]["error"]
+
+            timed_out = subprocess.CompletedProcess(command, 3, "", "OpenBB request timed out")
+            with patch.object(server.subprocess, "run", return_value=timed_out):
+                result = c.post("/api/stock-profile/ACME/refresh", headers=session_headers)
+            assert result.status_code == 200 and result.json()["profile"] == refreshed
+            assert result.json()["refresh"] == {
+                "ok": False, "error": "Public data source timed out. Try again later."}
 
             def timed_out_profile_worker(command, **kwargs):
                 raise subprocess.TimeoutExpired(command, kwargs["timeout"])

@@ -65,7 +65,7 @@ LEGACY_AGENT_MODELS = (
 _MODEL_REFRESH_LOCK = threading.Lock()
 _STOCK_PROFILE_LOCKS: dict[str, threading.Lock] = {}
 _STOCK_PROFILE_LOCKS_GUARD = threading.Lock()
-_STOCK_PROFILE_TIMEOUT_SECONDS = 120
+_STOCK_PROFILE_TIMEOUT_SECONDS = 180
 _STOCK_PROFILE_OPENBB_UNAVAILABLE_EXIT = 3
 
 app = FastAPI(title="Argus", docs_url=None, redoc_url=None)
@@ -226,7 +226,7 @@ def _stock_profile_ticker(value: str) -> str:
     ticker = _safe_ticker(value)
     if ticker.startswith("-"):
         raise HTTPException(400, "Invalid ticker")
-    return ticker
+    return ticker.replace(".", "-")
 
 
 def _stock_profile_path(ticker: str) -> Path:
@@ -258,9 +258,13 @@ def _validate_stock_profile(profile: Any, ticker: str) -> dict:
                 "metrics", "annual_facts", "scores", "sources"}
     if not isinstance(profile, dict) or not required.issubset(profile):
         raise ValueError("Stock Profile snapshot is incomplete")
-    if profile["schema_version"] != 1 or profile["ticker"] != ticker:
+    version = profile["schema_version"]
+    if type(version) is not int or version not in {1, 2} or profile["ticker"] != ticker:
         raise ValueError("Stock Profile snapshot has an invalid schema or ticker")
-    if not isinstance(profile["status"], str) or profile["status"] not in {"partial", "complete"}:
+    valid_statuses = {"partial", "complete"} if version == 1 else {
+        "scored", "out_of_scope", "insufficient_data"
+    }
+    if not isinstance(profile["status"], str) or profile["status"] not in valid_statuses:
         raise ValueError("Stock Profile snapshot has an invalid status")
     try:
         timestamp = datetime.fromisoformat(profile["refreshed_at"].replace("Z", "+00:00"))
@@ -269,15 +273,29 @@ def _validate_stock_profile(profile: Any, ticker: str) -> dict:
     if timestamp.tzinfo is None:
         raise ValueError("Stock Profile refresh time must include a timezone")
     company = profile["company"]
-    company_keys = {"name", "exchange", "currency", "quote_type", "eligible", "scope_message", "sec_identity"}
+    company_keys = {"name", "exchange", "currency", "quote_type", "eligible", "scope_message"}
+    if version == 1:
+        company_keys.add("sec_identity")
     if (not isinstance(company, dict) or not company_keys.issubset(company)
             or not isinstance(company.get("name"), str)
             or not isinstance(company.get("eligible"), bool)
             or not isinstance(company.get("scope_message"), str)):
         raise ValueError("Stock Profile snapshot lacks verified company identity")
-    sec_identity = company.get("sec_identity")
-    if not isinstance(sec_identity, dict) or not {"domestic", "security_title", "ticker_count", "jurisdiction"}.issubset(sec_identity):
-        raise ValueError("Stock Profile snapshot lacks SEC identity evidence")
+    if version == 1:
+        sec_identity = company.get("sec_identity")
+        if not isinstance(sec_identity, dict) or not {"domestic", "security_title", "ticker_count", "jurisdiction"}.issubset(sec_identity):
+            raise ValueError("Stock Profile snapshot lacks SEC identity evidence")
+    else:
+        reason = profile.get("status_reason")
+        if not isinstance(reason, str) or (not company["eligible"] and not reason.strip()):
+            raise ValueError("Stock Profile snapshot lacks a status reason")
+        if ((profile["status"] == "scored" and not company["eligible"])
+                or (profile["status"] == "out_of_scope" and company["eligible"])):
+            raise ValueError("Stock Profile status conflicts with eligibility")
+        if not isinstance(company.get("multi_class"), bool):
+            raise ValueError("Stock Profile snapshot has invalid multi-class status")
+        if "cik" in company and company["cik"] is not None and not isinstance(company["cik"], str):
+            raise ValueError("Stock Profile snapshot has an invalid CIK")
     if not all(isinstance(profile[key], dict) for key in ("quote", "metrics", "annual_facts", "scores")):
         raise ValueError("Stock Profile snapshot has invalid data sections")
     if not {"price", "currency", "as_of"}.issubset(profile["quote"]):
@@ -292,7 +310,24 @@ def _validate_stock_profile(profile: Any, ticker: str) -> dict:
         raise ValueError("Stock Profile snapshot lacks annual facts sections")
     if any(not isinstance(profile["annual_facts"][key], list) for key in annual_keys):
         raise ValueError("Stock Profile annual facts must be lists")
+    if version == 2:
+        v2_annual_keys = {"operating_income", "interest_expense", "diluted_eps",
+                          "dividends_per_share", "diluted_shares"}
+        if not v2_annual_keys.issubset(profile["annual_facts"]):
+            raise ValueError("Stock Profile v2 snapshot lacks annual facts sections")
+        for key, facts in profile["annual_facts"].items():
+            if not isinstance(key, str) or not isinstance(facts, list):
+                raise ValueError("Stock Profile v2 annual facts must be named lists")
+            for fact in facts:
+                if (not isinstance(fact, dict)
+                        or not isinstance(fact.get("source"), str)
+                        or not fact["source"].strip()
+                        or type(fact.get("fiscal_year")) is not int):
+                    raise ValueError("Stock Profile v2 annual facts require a source and fiscal year")
     scores = profile["scores"]
+    if version == 2:
+        _validate_stock_profile_v2_scores(scores, company["eligible"])
+        return profile
     for name, denominator in (("growth", 19), ("dividend", 12)):
         score = scores.get(name)
         if not isinstance(score, dict) or score.get("denominator") != denominator:
@@ -311,6 +346,107 @@ def _validate_stock_profile(profile: Any, ticker: str) -> dict:
         if not company["eligible"] and (score["supported"] or score["refuted"] or score["unresolved"] != denominator):
             raise ValueError("An ineligible instrument cannot receive a company score")
     return profile
+
+
+_STOCK_PROFILE_CHECKS = {
+    "growth": (19, {"G2", "G3", "G6", "G9", "G11", "G12", "G16", "G19"}, 13),
+    "dividend": (12, {"D2", "D3", "D4", "D5", "D6", "D7", "D8", "D10", "D11", "D12"}, 7),
+}
+_STOCK_PROFILE_NOT_COUNTED_REASONS = {
+    "not_applicable", "missing_data", "mixed_result", "judgement", "peer"
+}
+_STOCK_PROFILE_UNSCORED_IDS = {
+    "judgement": {"D1", "D9", "G1", "G4", "G13", "G14", "G15", "G17", "G18"},
+    "peer": {"G5", "G7", "G8", "G10"},
+}
+
+
+def _validate_stock_profile_v2_scores(scores: dict, eligible: bool) -> None:
+    if not isinstance(scores, dict):
+        raise ValueError("Stock Profile snapshot has invalid scores")
+    for name, (denominator, automated, target) in _STOCK_PROFILE_CHECKS.items():
+        score = scores.get(name)
+        if not isinstance(score, dict) or not isinstance(score.get("criteria"), list):
+            raise ValueError("Stock Profile snapshot lacks track criteria")
+        criteria = score["criteria"]
+        if len(criteria) != denominator:
+            raise ValueError("Stock Profile snapshot has an invalid criterion count")
+        ids = [item.get("id") if isinstance(item, dict) else None for item in criteria]
+        if any(not isinstance(identifier, str) for identifier in ids):
+            raise ValueError("Stock Profile snapshot has invalid criterion identifiers")
+        expected_ids = {f"{name[0].upper()}{index}" for index in range(1, denominator + 1)}
+        if len(set(ids)) != denominator or set(ids) != expected_ids:
+            raise ValueError("Stock Profile snapshot has invalid criterion identifiers")
+        passed = evaluable = not_applicable = 0
+        for item in criteria:
+            criterion_keys = {"id", "status", "value", "unit", "periods", "source",
+                              "source_url", "reason", "reason_category"}
+            if not isinstance(item, dict) or not criterion_keys.issubset(item):
+                raise ValueError("Stock Profile snapshot has incomplete criterion status")
+            if not isinstance(item["periods"], list):
+                raise ValueError("Stock Profile criterion periods must be a list")
+            status = item["status"]
+            reason = item["reason_category"]
+            identifier = item["id"]
+            if not isinstance(status, str):
+                raise ValueError("Stock Profile snapshot has an invalid criterion status")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("Not-counted criterion has an invalid reason")
+            if not isinstance(item["reason"], str) or not item["reason"].strip():
+                raise ValueError("Stock Profile criterion lacks a reason")
+            expected_unscored = next(
+                (category for category, identifiers in _STOCK_PROFILE_UNSCORED_IDS.items()
+                 if identifier in identifiers), None
+            )
+            if expected_unscored:
+                if status != "not_counted" or reason != expected_unscored:
+                    raise ValueError("Unscored criterion has an invalid status or category")
+                continue
+            if status in {"pass", "fail"}:
+                if reason is not None:
+                    raise ValueError("Evaluated criteria cannot have a not-counted reason")
+                evaluable += identifier in automated
+                passed += status == "pass" and identifier in automated
+            elif status == "not_counted":
+                if reason not in _STOCK_PROFILE_NOT_COUNTED_REASONS:
+                    raise ValueError("Not-counted criterion has an invalid reason")
+                if reason == "not_applicable" and identifier in automated:
+                    not_applicable += 1
+                if identifier not in automated and reason not in {"judgement", "peer"}:
+                    raise ValueError("Unscored criterion has an invalid category")
+                if identifier in automated and reason in {"judgement", "peer"}:
+                    raise ValueError("Automated criterion has an invalid category")
+                if not eligible and identifier in automated and reason != "missing_data":
+                    raise ValueError("Ineligible snapshots cannot evaluate automated criteria")
+            else:
+                raise ValueError("Stock Profile snapshot has an invalid criterion status")
+        applicable = len(automated) - not_applicable
+        if not eligible and evaluable:
+            raise ValueError("Ineligible instruments cannot receive a score")
+        expected_applicable = score.get("applicable")
+        expected_evaluable = score.get("evaluable")
+        expected_passed = score.get("passed")
+        if any(type(value) is not int for value in (expected_applicable, expected_evaluable, expected_passed)):
+            raise ValueError("Stock Profile snapshot has invalid track counts")
+        if (expected_applicable, expected_evaluable, expected_passed) != (applicable, evaluable, passed):
+            raise ValueError("Stock Profile track counts do not match its criteria")
+        threshold = target / denominator
+        ratio = passed / evaluable if evaluable else None
+        coverage = evaluable / applicable if applicable else None
+        verdict = ("Insufficient data" if not eligible or applicable == 0 or evaluable * 5 < applicable * 4
+                   else "Good" if passed * denominator >= evaluable * target else "Below target")
+        fractions = (("threshold", threshold), ("ratio", ratio), ("coverage", coverage))
+        for field, expected in fractions:
+            actual = score.get(field)
+            if expected is None:
+                valid = actual is None
+            else:
+                valid = (type(actual) in {int, float} and math.isfinite(actual)
+                         and actual == expected)
+            if not valid:
+                raise ValueError("Stock Profile score ratios do not match its criteria")
+        if score.get("verdict") != verdict or score.get("label") != "Automated screen, not a buy signal":
+            raise ValueError("Stock Profile verdict does not match its criteria")
 
 
 def _stock_profile_lock(ticker: str) -> threading.Lock:
@@ -369,9 +505,12 @@ def _refresh_stock_profile(ticker: str) -> dict:
                                 timeout=_STOCK_PROFILE_TIMEOUT_SECONDS, check=False,
                                 env=_stock_profile_environment())
         if result.returncode:
+            detail = (result.stderr or "").lower()
+            if (result.returncode == _STOCK_PROFILE_OPENBB_UNAVAILABLE_EXIT
+                    and ("timed out" in detail or "timeout" in detail)):
+                raise RuntimeError("Public data source timed out. Try again later.")
             if result.returncode == _STOCK_PROFILE_OPENBB_UNAVAILABLE_EXIT:
                 raise RuntimeError("OpenBB is unavailable. Try again later.")
-            detail = (result.stderr or "").lower()
             if "429" in detail or "rate limit" in detail or "too many requests" in detail:
                 raise RuntimeError("Public data source is rate limited. Try again later.")
             if "timed out" in detail or "timeout" in detail:
